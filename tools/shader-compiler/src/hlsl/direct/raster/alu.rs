@@ -112,6 +112,8 @@ impl Lowering<'_, '_> {
                         | "v_and_b32"
                         | "v_or_b32"
                         | "v_min_u32"
+                        | "v_min_i32"
+                        | "v_max_i32"
                         | "v_lshl_or_b32"
                         | "v_lshlrev_b32"
                         | "v_ashrrev_i32"

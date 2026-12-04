@@ -209,3 +209,37 @@ impl QuadExec {
         Ok(Some((region.end, condition)))
     }
 }
+
+impl QuadExec {
+    /// Narrow an already guarded arm without introducing a separate restore.
+    /// Only the parent's terminal restore may be shared by these empty edges.
+    pub(in super::super) fn narrow_chain(
+        &mut self,
+        l: &mut Lowering,
+        block: usize,
+        defined: &BTreeMap<Reg, Defined>,
+        target: usize,
+    ) -> Result<Option<Predicated>, String> {
+        let at = l.current;
+        let cmp = &l.em.insns[at];
+        let Some(skip) = l.em.insns.get(at + 1) else { return Ok(None) };
+        if !kill::supported_comparison(cmp)
+            || skip.mnemonic != "s_cbranch_execz"
+            || skip.aux.imm <= 0
+            || branch::target(&l.em.insns, skip)? != target
+        {
+            return Ok(None);
+        }
+        let entry = self.exec;
+        let bit = kill::compare(l, block, cmp, defined)?;
+        self.exec = Mask { lanes: Lanes::Selected, bit, uniform: None };
+        Ok(Some(Predicated {
+            target,
+            skip: Some(super::super::resource_region::Skip { at: at + 1, end: target, quad: true }),
+            alternate: None,
+            entry,
+            incoming: Vec::new(),
+            defined: defined.clone(),
+        }))
+    }
+}

@@ -756,3 +756,38 @@ fn an_scc_branch_at_a_loop_header_translates() {
     );
     translate(&words).unwrap();
 }
+
+#[test]
+fn a_scalar_derived_first_lane_under_a_partial_mask_translates() {
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).unwrap();
+    // Save EXEC, keep lanes greater than zero, convert scalar 3 to a vector,
+    // then read its first active lane before restoring the original EXEC.
+    words.splice(
+        insert..insert,
+        [
+            0xbeac047e, 0x7da20280, // save EXEC; v_cmpx_lt_u32 0, v1
+            0x7e460c83, // v_cvt_f32_u32 v35, 3
+            0x7e480523, // v_readfirstlane_b32 s36, v35
+            0xbefe042c, // restore EXEC
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_varying_overwrite_invalidates_the_scalar_derived_value() {
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).unwrap();
+    words.splice(
+        insert..insert,
+        [
+            0xbeac047e, 0x7da20280, // save EXEC; keep lanes above zero
+            0x7e460c83, // v_cvt_f32_u32 v35, 3
+            0x7e460301, // v_mov_b32 v35, v1
+            0x7e480523, // v_readfirstlane_b32 s36, v35
+            0xbefe042c,
+        ],
+    );
+    assert!(translate(&words).unwrap_err().contains("converged full wave"));
+}

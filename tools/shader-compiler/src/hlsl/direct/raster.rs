@@ -9,6 +9,7 @@ mod mesh;
 pub(in crate::hlsl) use mesh::lower_mesh;
 mod mesh_loop;
 mod mesh_mask;
+mod mesh_uniform;
 mod mesh_views;
 mod quad;
 mod resource_region;
@@ -281,8 +282,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
     };
     let latches = if state.quad.is_some() { quad::loops::latches(&em.insns) } else { BTreeMap::new() };
     let mut active_loop = None;
-    let mut predicated: Option<quad::Predicated> = None;
-    let mut resource_guard: Option<branch::Scope> = None;
+    let mut predicated: Vec<resource_region::Frame> = Vec::new();
     let mut nested_kill: Option<quad::GuardedKill> = None;
     let mut vertex_guard: Option<branch::Scope> = None;
     let mut forward = branch::Forward::default();
@@ -319,9 +319,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             instructions.nth(target - i - 2);
             continue;
         }
-        if let Some((next, condition)) =
-            resource_region::advance(&mut l, block, &mut state, &mut predicated, &mut resource_guard)?
-        {
+        if let Some((next, condition)) = resource_region::advance(&mut l, block, &mut state, &mut predicated)? {
             if let Some(condition) = condition {
                 if !partials.is_empty() {
                     return Err("direct: pending interpolation crosses a guarded resource access".into());
@@ -360,7 +358,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         if let Some(&latch) = latches.get(&i)
             && active_loop.is_none()
             && partials.is_empty()
-            && predicated.is_none()
+            && predicated.is_empty()
             && nested_kill.is_none()
             && forward.next().is_none_or(|next| next > latch)
             && let Some(header) =
@@ -559,15 +557,27 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 .quad
                 .as_mut()
                 .ok_or_else(|| format!("direct: unsupported {:?} EXEC region at {:#x}", ex.stage, ins.offset))?;
-            if let Some(region) = q.predicated(&mut l, block, &mut state.defined)? {
+            let region = q.predicated(&mut l, block, &mut state.defined)?;
+            let shared = region.is_none() && predicated.last().is_some_and(|frame| frame.region.alternate.is_none());
+            let region = if shared {
+                q.narrow_chain(&mut l, block, &state.defined, predicated.last().expect("parent region").region.target)?
+            } else {
+                region
+            };
+            if let Some(region) = region {
                 if forward.next().is_some_and(|next| region.target >= next) {
                     return Err("direct: predicated region crosses a uniform branch target".into());
                 }
-                predicated = Some(region);
+                if predicated.last().is_some_and(|parent| {
+                    !shared && region.target >= parent.region.skip.map_or(parent.region.target, |skip| skip.end)
+                }) {
+                    return Err("direct: nested EXEC region crosses its parent restore".into());
+                }
+                predicated.push(resource_region::Frame::new(region));
                 continue;
             }
             if partials.is_empty()
-                && predicated.is_none()
+                && predicated.is_empty()
                 && let Some((end, selected)) =
                     match q.selection_chain(&mut l, block, &mut state.defined, &mut state.packs, forward.next())? {
                         Some(result) => Some(result),
@@ -582,7 +592,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 continue;
             }
             if partials.is_empty()
-                && predicated.is_none()
+                && predicated.is_empty()
                 && nested_kill.is_none()
                 && let Some((region, inside, active)) =
                     quad::GuardedKill::begin(&mut l, block, &mut state, forward.next())?
@@ -597,7 +607,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             let q = state.quad.as_mut().expect("pixel EXEC");
             if save_exec
                 && partials.is_empty()
-                && predicated.is_none()
+                && predicated.is_empty()
                 && nested_kill.is_none()
                 && let Some((end, next, killed)) =
                     match q.subset_kill(&mut l, block, &mut state.defined, forward.next())? {
@@ -639,8 +649,13 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             continue;
         }
         if let Some(quad) = &mut state.quad
-            && (quad.first_lane(&mut l, block, ins, &mut state.defined, resource_guard.is_some())?
-                || quad.instruction(&mut l, block, ins, &mut state.defined, &mut state.packs)?)
+            && (quad.first_lane(
+                &mut l,
+                block,
+                ins,
+                &mut state.defined,
+                predicated.iter().any(|frame| frame.guard.is_some()),
+            )? || quad.instruction(&mut l, block, ins, &mut state.defined, &mut state.packs)?)
         {
             state.bary_overwritten |= matches!(ins.dst.as_slice(), [Opnd::Vgpr(0 | 1)]);
             continue;
@@ -675,7 +690,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         }
         if ins.mnemonic == "image_store" {
             if !state.quad.as_ref().is_some_and(quad::QuadExec::covered)
-                && !predicated.as_ref().is_some_and(quad::Predicated::covered)
+                && !predicated.iter().any(|frame| frame.region.covered())
             {
                 return Err("direct: raster texture stores need a mask restricted to covered pixels".into());
             }
@@ -688,7 +703,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             continue;
         }
         if resources::bit_atomic(ins) {
-            if ex.stage != Stage::Pixel || !predicated.as_ref().is_some_and(quad::Predicated::covered) {
+            if ex.stage != Stage::Pixel || !predicated.iter().any(|frame| frame.region.covered()) {
                 return Err("direct: raster UAV updates need a mask restricted to covered pixels".into());
             }
             let (next, dependencies) = resources::structured_write(&mut l, block, ins, &state.defined)?;
@@ -894,11 +909,11 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             state.defined.insert(Reg::Scc, Defined::Word);
         }
         if matches!(reg, Reg::S(_))
-            && let Some(region) = &mut predicated
-            && region.skip.is_none()
+            && let Some(frame) = predicated.last_mut()
+            && frame.region.skip.is_none()
         {
             // An unskipped scalar move reaches both vector arms, even when EXEC is empty.
-            region.defined.insert(reg, Defined::Word);
+            frame.region.defined.insert(reg, Defined::Word);
         }
     }
     if merged && !returned {

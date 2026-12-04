@@ -10,16 +10,48 @@ pub(super) struct Skip {
     pub quad: bool,
 }
 
+pub(super) struct Frame {
+    pub region: quad::Predicated,
+    pub guard: Option<branch::Scope>,
+}
+
+impl Frame {
+    pub fn new(region: quad::Predicated) -> Self {
+        Self { region, guard: None }
+    }
+}
+
 /// Enter the selected arm and merge it at its own EXECZ target. Complementary
 /// arms can independently require a whole-quad resource guard.
 pub(super) fn advance(
     l: &mut Lowering,
     mut block: usize,
     state: &mut branch::State,
-    pending: &mut Option<quad::Predicated>,
-    guard: &mut Option<branch::Scope>,
+    pending: &mut Vec<Frame>,
 ) -> Result<Option<(usize, Option<Value>)>, String> {
-    let Some(region) = pending.as_mut() else { return Ok(None) };
+    let mut closed = false;
+    loop {
+        let depth = pending.len();
+        let Some((next, condition)) = advance_one(l, block, state, pending)? else {
+            return Ok(closed.then_some((block, None)));
+        };
+        block = next;
+        if condition.is_some() || pending.len() == depth {
+            return Ok(Some((block, condition)));
+        }
+        // Several narrowing comparisons can branch to the same restore.
+        // Close their guards from the innermost one through the parent.
+        closed = true;
+    }
+}
+
+fn advance_one(
+    l: &mut Lowering,
+    mut block: usize,
+    state: &mut branch::State,
+    pending: &mut Vec<Frame>,
+) -> Result<Option<(usize, Option<Value>)>, String> {
+    let Some(Frame { region, guard }) = pending.last_mut() else { return Ok(None) };
     if let Some(skip) = region.skip
         && skip.at == l.current
     {
@@ -52,7 +84,7 @@ pub(super) fn advance(
         region.skip = other_skip;
         region.alternate = None;
     } else {
-        q.restore(l, block, pending.take().expect("pending region"), &mut state.defined);
+        q.restore(l, block, pending.pop().expect("pending region").region, &mut state.defined);
     }
     Ok(Some((block, None)))
 }
@@ -69,9 +101,60 @@ pub(super) fn end(l: &Lowering, start: usize) -> Option<usize> {
 
 /// The nested-kill path may also build its kill predicate from scalar masks.
 pub(super) fn fixed_body(l: &Lowering, start: usize, end: usize, kill: bool) -> bool {
+    classify_body(l, start, end, kill).is_some_and(|guard| guard)
+}
+
+fn classify_body(l: &Lowering, start: usize, end: usize, kill: bool) -> Option<bool> {
+    let narrow = crate::meta::pixel_wave32(&l.em.ex.fssm);
+    let mov = if narrow { "s_mov_b32" } else { "s_mov_b64" };
+    let mut saved = std::collections::BTreeSet::new();
     let mut needs_guard = false;
-    for (index, ins) in (start..end).zip(&l.em.insns[start..end]) {
+    let mut index = start;
+    while index < end {
+        let at = index;
+        let ins = &l.em.insns[at];
+        index += 1;
+        if !kill
+            && ins.mnemonic == mov
+            && ins.src == [Opnd::ExecLo]
+            && let [Opnd::Sgpr(reg @ 0..=105)] = ins.dst.as_slice()
+            && (narrow || reg.is_multiple_of(2))
+        {
+            saved.insert(*reg);
+            continue;
+        }
+        if !kill && (kill::supported_comparison(ins) || ins.mnemonic.starts_with("s_and_saveexec_")) {
+            if kill::supported_comparison(ins)
+                && let Some(skip) = l.em.insns.get(at + 1)
+                && skip.mnemonic == "s_cbranch_execz"
+                && skip.aux.imm > 0
+                && branch::target(&l.em.insns, skip).ok() == Some(end)
+            {
+                classify_body(l, at + 2, end, false)?;
+                return Some(true);
+            }
+            index = nested_end(l, at, end, &saved)?;
+            needs_guard = true;
+            continue;
+        }
         if matches!(ins.mnemonic.as_str(), "s_waitcnt" | "s_nop" | "v_nop") {
+            continue;
+        }
+        if ins.mnemonic == "s_mov_b32" && ins.dst == [Opnd::Null] {
+            continue;
+        }
+        if !kill && (branch::conditional(ins) || ins.mnemonic == "s_branch") {
+            let Ok(target) = branch::target(&l.em.insns, ins) else { return None };
+            // Close each inner branch before the outer EXEC restore. This
+            // keeps its SSA joins inside the resource guard's selected quads.
+            if target <= at || target >= end {
+                return None;
+            }
+            needs_guard = true;
+            continue;
+        }
+        if !kill && ins.enc == Enc::Sopc && ins.mnemonic.starts_with("s_cmp_") {
+            needs_guard = true;
             continue;
         }
         if ins.mnemonic == "v_readfirstlane_b32"
@@ -84,16 +167,17 @@ pub(super) fn fixed_body(l: &Lowering, start: usize, end: usize, kill: bool) -> 
         }
         if ins.enc == Enc::Smem
             && matches!(ins.op, 2 | 3)
-            && l.em.dsel_loads.contains_key(&index)
-            && !l.em.field_reads.contains_key(&index)
-            && l.em.pointer_base(index).is_none()
+            && (l.em.dsel_loads.contains_key(&at)
+                || matches!(l.em.res.get(&at).map(Vec::as_slice), Some([Res::HeapLoad(_) | Res::HeapSamplerLoad(_)])))
+            && !l.em.field_reads.contains_key(&at)
+            && l.em.pointer_base(at).is_none()
         {
             continue;
         }
         if ins.enc == Enc::Smem
             && (8..=12).contains(&ins.op)
             && matches!(
-                l.em.res.get(&index).map(Vec::as_slice),
+                l.em.res.get(&at).map(Vec::as_slice),
                 Some([Res::Cb(_) | Res::Raw(_, false) | Res::Buf(_, false)])
             )
         {
@@ -130,15 +214,15 @@ pub(super) fn fixed_body(l: &Lowering, start: usize, end: usize, kill: bool) -> 
             continue;
         }
         if !matches!(ins.dst.as_slice(), [Opnd::Vgpr(_)]) {
-            return false;
+            return None;
         }
         if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3)
             && !ins.mnemonic.starts_with("v_interp")
-            && !l.em.epilog_pack.contains_key(&index)
+            && !l.em.epilog_pack.contains_key(&at)
         {
             continue;
         }
-        let resource = l.em.res.get(&index).map(Vec::as_slice);
+        let resource = l.em.res.get(&at).map(Vec::as_slice);
         match (ins.enc, ins.mnemonic.as_str(), resource) {
             (
                 Enc::Mubuf,
@@ -149,14 +233,58 @@ pub(super) fn fixed_body(l: &Lowering, start: usize, end: usize, kill: bool) -> 
             (Enc::Mimg, "image_load" | "image_load_mip", Some([Res::Tex(_, 1 | 5)])) => {}
             (
                 Enc::Mimg,
-                "image_sample" | "image_sample_lz" | "image_sample_b",
-                Some([Res::Tex(_, 1 | 5), Res::Samp(slot)]),
+                "image_sample" | "image_sample_lz" | "image_sample_b" | "image_sample_d",
+                Some([Res::Tex(_, 1 | 5) | Res::HeapTexture(_, 1 | 5), Res::Samp(slot)]),
             ) if !l.em.heap_sampler_slots.contains(slot) => {}
+            (Enc::Mimg, "image_sample_lz", Some([Res::Tex(_, 3), Res::Samp(slot)]))
+                if !l.em.heap_sampler_slots.contains(slot) => {}
             (Enc::Mimg, "image_gather4_lz", Some([Res::Tex(_, 1), Res::Samp(slot)]))
                 if !l.em.heap_sampler_slots.contains(slot) => {}
-            _ => return false,
+            _ => return None,
         }
         needs_guard = true;
     }
-    needs_guard
+    Some(needs_guard)
+}
+
+/// A child arm restores only the mask saved at its own entry. Parent restores
+/// remain outside it, so a skipped child cannot enable its parent's other lanes.
+fn nested_end(l: &Lowering, start: usize, limit: usize, saved: &std::collections::BTreeSet<u8>) -> Option<usize> {
+    let code = &l.em.insns;
+    let narrow = crate::meta::pixel_wave32(&l.em.ex.fssm);
+    let save = if narrow { "s_and_saveexec_b32" } else { "s_and_saveexec_b64" };
+    let mov = if narrow { "s_mov_b32" } else { "s_mov_b64" };
+    let andn = if narrow { "s_andn2_b32" } else { "s_andn2_b64" };
+    let skip = code.get(start + 1)?;
+    if skip.mnemonic != "s_cbranch_execz" || skip.aux.imm <= 0 {
+        return None;
+    }
+    let end = branch::target(code, skip).ok()?;
+    if end <= start + 1 || end >= limit {
+        return None;
+    }
+    classify_body(l, start + 2, end, false)?;
+    let switch = &code[end];
+    let Opnd::Sgpr(reg) = switch.src.first()? else { return None };
+    let own_save = code[start].mnemonic == save && code[start].dst == [Opnd::Sgpr(*reg)];
+    if !(own_save || saved.contains(reg)) || switch.dst != [Opnd::ExecLo] {
+        return None;
+    }
+    if switch.mnemonic == mov && switch.src.len() == 1 {
+        return Some(end + 1);
+    }
+    if switch.mnemonic != andn || switch.src != [Opnd::Sgpr(*reg), Opnd::ExecLo] {
+        return None;
+    }
+    let other = code.get(end + 1)?;
+    if other.mnemonic != "s_cbranch_execz" || other.aux.imm <= 0 {
+        return None;
+    }
+    let restore = branch::target(code, other).ok()?;
+    if restore <= end + 1 || restore >= limit {
+        return None;
+    }
+    classify_body(l, end + 2, restore, false)?;
+    let last = &code[restore];
+    (last.mnemonic == mov && last.dst == [Opnd::ExecLo] && last.src == [Opnd::Sgpr(*reg)]).then_some(restore + 1)
 }

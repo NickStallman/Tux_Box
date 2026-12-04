@@ -24,7 +24,7 @@ COUNTS = (3, 67, 128, 0, 129)
 DIRECT_CASES = (
     *(f"plain-{count}" for count in COUNTS), "bad-index", "wide-128", "widest-128",
     "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67",
-    "bound-first-3", "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67",
+    "bound-first-3", "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67", "scalar-first-3", "scalar-first-67", "scalar-branch-first-67",
 )
 SOURCE_CASES = (*DIRECT_CASES, *(f"swizzle-{count}" for count in COUNTS), "half-3", "half-67", "half-128",
                 "loop-3", "loop-67", "loop-128", "lds-128", "own-3")
@@ -400,6 +400,18 @@ def main():
                          "v_readfirstlane_b32 s35, v35\nv_add_f32 v21, s35, v21\n"
                          "s_mov_b64 exec, s[44:45]\n")
                 assembly = assembly.replace("s_cmp_eq_u32 s20, 0", guard + "s_cmp_eq_u32 s20, 0")
+            if case.startswith("scalar-"):
+                # Lane zero is inactive during the arithmetic. The scalar must
+                # still read 6.0 while that lane's VGPR retains its old 2.0.
+                branch = "s_cmp_eq_u32 s1, 1\ns_cbranch_scc0 7\n" if case.startswith("scalar-branch-") else ""
+                scalar = ("v_mov_b32 v35, 2.0\ns_mov_b64 s[44:45], exec\nv_cmpx_lt_u32 0, v1\n" + branch
+                          + "v_cvt_f32_u32 v35, 3\nv_mul_f32 v35, 2.0, v35\nv_readfirstlane_b32 s35, v35\n"
+                            "s_cmp_eq_u32 s35, 0x40c00000\ns_cselect_b32 s36, 0, 2.0\nv_add_f32 v21, s36, v21\n"
+                            "s_mov_b64 exec, s[44:45]\nv_readfirstlane_b32 s37, v35\ns_cmp_eq_u32 s1, 0\n"
+                            "s_cselect_b32 s38, 2.0, 6.0\ns_cmp_eq_u32 s37, s38\ns_cselect_b32 s36, 0, 2.0\n"
+                            "v_add_f32 v21, s36, v21\nv_cmp_eq_u32 vcc, 0, v1\nv_cndmask_b32 v36, 6.0, 2.0, vcc\n"
+                            "v_sub_f32 v36, v35, v36\nv_add_f32 v21, v36, v21\n")
+                assembly = assembly.replace("s_cmp_eq_u32 s20, 0", scalar + "s_cmp_eq_u32 s20, 0")
             if case.startswith("count-"):
                 sense = case.split("-")[1]
                 cmp = "eq" if sense == "scc0" else "lg"
@@ -446,7 +458,7 @@ def main():
         subprocess.run([a.dxv, trial / "clip-pixel.cso"], check=True, timeout=30)
         _, status, fields = run_gpu_guest(SRC/"translated_guest.cpp", "translated-mesh.exe", trial,
             a.work, a.proton, a.prefix, a.provider, a.compiler_dir,
-            extra_env={"TUXBOX_NULL_PIPELINES": "0"})
+            extra_env={"TUXBOX_NULL_PIPELINES": "0"}, timeout=90)
     passed = validate(status, fields, a.adapter.lower())
     report = dict(passed=passed, scope="Synthetic console NGG translated to desktop D3D12 mesh shader",
                   adapter=a.adapter.lower(), cases=len(CASES)*2, compared_words=len(CASES)*128,

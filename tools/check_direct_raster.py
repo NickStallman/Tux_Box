@@ -71,6 +71,120 @@ def guarded_scalar_program(export_value=()):
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
 
 
+def guarded_branch_program(taken=True, escaping=False):
+    # Only quads with X bit two set execute the scalar comparison and branch.
+    # The skipped branch must preserve v8's incoming value of eleven.
+    inner = (0xbe800397 if taken else 0xbe80038b, 0xbf069700,
+             0xbf840001 if not escaping else 0xbf840003, 0x7e100200, 0xbefd0380)
+    code = (0xbe94047e, 0x7e0c0f02, 0x360c0c84, 0x7e10028b, 0x7daa0c80, 0xbf880005,
+            *inner, 0xbefe0414, 0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
+def guarded_cube_program():
+    sample_at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
+    code = (*SAMPLER_PIXEL_CODE[:10], 0x7e000f02, 0x7e020f03, 0x2c0c0081, 0x260c0c85,
+            0x7e0c0d06, 0x36080081, 0x360a0281, 0x7e080d04, 0x7e0a0d05, 0x100808f0,
+            0x100a0af0, 0x060808ff, 0x3fa00000, 0x060a0aff, 0x3fa00000, 0xbf8cc07f,
+            0x7e0e02ff, 0x41300000, 0xbea8047e, 0x36100084, 0x7daa1080, 0xbf880002,
+            0xf09c0118, 0x00a10704, 0xbefe0428, *SAMPLER_PIXEL_CODE[sample_at + 2:])
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302,
+                   user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+
+
+NESTED_GUARDS = (
+    ("nested_guard_cmpx", False, False, False),
+    ("nested_guard_save", True, False, False),
+    ("nested_guard_cmpx_else", False, True, False),
+    ("nested_guard_save_else", True, True, False),
+    ("nested_guard_empty", False, False, True),
+    ("nested_guard_save_empty", True, True, True),
+    ("nested_guard_cmpx32", False, False, False),
+    ("nested_guard_save_else32", True, True, False),
+    ("nested_guard_shared", False, False, False),
+)
+
+
+def nested_guard_program(saveexec=False, complement=False, empty=False, bad_restore=False, wave32=False, shared_restore=False):
+    # Outer quads select X bit two. The inner mask selects odd rows. Scalar
+    # writes belong to each guarded arm and vector writes preserve other lanes.
+    code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty else 0x360c0c84,
+            0x360e0e81, 0x7e10028b, 0xbea8047e, 0x7daa0c80, 0xbf880000]
+    code += [0x7d8a0e80, 0xbeaa246a] if saveexec else [0xbeaa047e, 0x7daa0e80]
+    inner_skip = len(code)
+    code += [0xbf880000, 0xbe800397, 0x7e100200]
+    if complement:
+        code[inner_skip] |= len(code) - inner_skip - 1
+        code += [0x8afe7e2a]
+        other_skip = len(code)
+        code += [0xbf880000, 0xbe800391, 0x7e100200]
+        code[other_skip] |= len(code) - other_skip - 1
+    else:
+        code[inner_skip] |= len(code) - inner_skip - 1
+    code += [0xbefe0428 if bad_restore else 0xbefe042a, 0x4a101088]
+    if shared_restore:
+        code.pop(inner_skip + 3)  # the inner restore
+        code[inner_skip] = 0xbf880000 | (len(code) - inner_skip - 1)
+    code[7] |= len(code) - 8
+    code += [0xbefe0428, 0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbeaa047e: 0xbeaa037e,
+                 0xbefe0428: 0xbefe0328, 0xbefe042a: 0xbefe032a,
+                 0xbeaa246a: 0xbeaa3c6a, 0x8afe7e2a: 0x8a7e7e2a}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def nested_sample_program(saveexec=False, shared_restore=False, gradients=False, heap=False, descriptor_inside=False):
+    # Coordinates are established before either mask. The inner sample uses
+    # implicit LOD and leaves every lane outside both selections at eleven.
+    sample_at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
+    header = SAMPLER_PIXEL_CODE[:sample_at]
+    if heap:
+        header = (0xbe800309, 0xbe810380, 0x8f028508, 0xf40c0100, 0x04000000, *SAMPLER_PIXEL_CODE[4:sample_at])
+    deferred = []
+    if heap and descriptor_inside:
+        deferred, header = header[3:5], (*header[:3], *header[5:])
+    code = [*header, 0x7e0c0f02, 0x7e0e0f03, 0x360c0c84,
+            0x360e0e81, 0x7e1c028b, 0xbea8047e, 0x7daa0c80, 0xbf880000]
+    outer_skip = len(code) - 1
+    code += [0x7d8a0e80, 0xbeaa246a] if saveexec else [0xbeaa047e, 0x7daa0e80]
+    inner_skip = len(code)
+    sample = [0xf0800108, 0x00a10704]
+    if gradients:
+        # Explicit derivatives precede coordinates: dX=(.5,0), dY=(0,.5).
+        sample = [0x7e1002f0, 0x7e120280, 0x7e140280, 0x7e1602f0,
+                  0x7e180304, 0x7e1a0305, 0xf0880108, 0x00a10708]
+    code += [0xbf880000, *deferred, *sample, 0xbf8c3f70, 0x7e1c0307]
+    code[inner_skip] |= len(code) - inner_skip - 1
+    if not shared_restore:
+        code += [0xbefe042a]
+    code[outer_skip] |= len(code) - outer_skip - 1
+    code += [0xbefe0428, 0xf8001801, 14, 0xbf810000]
+    user, used, bindings, features = SAMPLER_PIXEL_USER, SAMPLER_PIXEL_USED, SAMPLER_PIXEL_RESOURCES, 0
+    if heap:
+        user = [[0, 0, 1, 500, 8], [5, 0, 1, 0, 9]]
+        used = [[2, 0, 500, 0, 0x804], [0x401, 0, 0, 0, 0]]
+        bindings, features = [[2, 0, 500, 500], [1, 0, 0, 0]], 1 << 25
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302,
+                   user=user, used=used, bindings=bindings, features=features)
+
+
+def signed_minmax_program():
+    # Each pixel compares X minus eight with -2 and both signed extrema.
+    code = (
+        0x7e0c0f02, 0xd5260006, 0x02011106, 0xd5110008, 0x02018506, 0xd5120009,
+        0x02018506, 0xd512000a, 0x0201ff06, 0x80000000, 0xd511000b, 0x0201ff06,
+        0x7fffffff, 0xf800180f, 0x0b0a0908, 0xbf810000,
+    )
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
 def guarded_first_lane_program(source=0x7e120297, export_value=()):
     # Some quads skip the entire arm. Within an active quad every selected
     # lane supplies the same first-lane value, which only that arm consumes.
@@ -441,6 +555,14 @@ def programs(packed=False):
                 0x7e0c0d06, 0x36080081, 0x360a0281, 0x7e080d04, 0x7e0a0d05, 0x100808f0,
                 0x100a0af0, 0x060808ff, 0x3fa00000, 0x060a0aff, 0x3fa00000, 0xbf8cc07f,
                 0xf09c0118, 0x00a10704, *SAMPLER_PIXEL_CODE[sample_at + 2:])
+        shaders["sample_cube_guard"] = guarded_cube_program()
+        shaders["sample_nested_cmpx"] = nested_sample_program()
+        shaders["sample_nested_save"] = nested_sample_program(saveexec=True)
+        shaders["sample_nested_shared"] = nested_sample_program(shared_restore=True)
+        shaders["sample_nested_grad"] = nested_sample_program(gradients=True)
+        shaders["sample_nested_grad_shared"] = nested_sample_program(shared_restore=True, gradients=True)
+        shaders["sample_heap_nested"] = nested_sample_program(heap=True)
+        shaders["sample_heap_nested_load"] = nested_sample_program(heap=True, descriptor_inside=True)
         shaders["sample_cube"] = program(0, cube, [(*position[:-1], 3)], [(*target[:5], 1, 0)], enabled=0x302,
                                          user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
         # A one-texel X derivative gives LOD zero. A bias of one selects the
@@ -997,7 +1119,12 @@ def programs(packed=False):
         shaders["complement_first_lane"] = program(0, alternate, [(*position[:-1], 1)], [target], enabled=0x102)
         shaders["uniform_loop"] = uniform_loop_program()
         shaders["guarded_first_lane"] = guarded_first_lane_program()
+        shaders["signed_minmax"] = signed_minmax_program()
         shaders["guarded_scalar"] = guarded_scalar_program()
+        shaders["guarded_branch"] = guarded_branch_program()
+        shaders["guarded_branch_skip"] = guarded_branch_program(taken=False)
+        for name, save, complement, empty in NESTED_GUARDS:
+            shaders[name] = nested_guard_program(save, complement, empty, wave32=name.endswith("32"), shared_restore=name.endswith("shared"))
         shaders["covered_subset_kill"] = uniform_subset_kill_program(expand=False)
         # Two kills subtract from the same live mask. Each surviving pixel
         # must be odd in both X and Y, including at a clipped quad boundary.
@@ -1215,6 +1342,20 @@ Out main(uint id : SV_VertexID) {
                 if cube != expected_cube:
                     raise ValueError(f"sample_cube{suffix} face or texel mismatch")
                 words += len(expected_cube)
+                guarded = [r for r, _, _, _ in struct.iter_unpack("<4I", (trial / ("sample_cube_guard" + suffix)).read_bytes())]
+                expected_guarded = [value if (index % 16) & 4 or value == 17 else 0x41300000
+                                    for index, value in enumerate(expected_cube)]
+                if guarded != expected_guarded:
+                    raise ValueError(f"sample_cube_guard{suffix} selected or inactive value mismatch")
+                words += len(expected_guarded)
+                for name in ("sample_nested_cmpx", "sample_nested_save", "sample_nested_shared", "sample_nested_grad", "sample_nested_grad_shared", "sample_heap_nested", "sample_heap_nested_load"):
+                    actual = [r for r, _, _, _ in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
+                    expected_nested = [((0x3f800000 if name.startswith("sample_heap_nested") and clipped else 0x3fc00000) if x & 4 and y & 1 else 11)
+                                       if not clipped or 3 <= x < 11 and 3 <= y < 11 else 17
+                                       for y in range(16) for x in range(16)]
+                    if actual != expected_nested:
+                        raise ValueError(f"{name}{suffix} nested sample or inactive pixel mismatch")
+                    words += len(actual)
                 for name in ("sample_zero", "sample_auto", "sample_conditional", "sample_grad", "sample_grad_half", "sample_array_grad", "sample_array", "sample_else", "sample_compare_zero", "sample_bias", "sample_bias_zero", "sample_heap", "sample_heap_texel", "sample_heap_mip", "sample_offset", "sample_half", "sample_nsa", "sample_heap_sampler",
                              "sample_texel", "sample_texel_mip", "sample_masked", "sample_masked_empty", "sample_masked_texel", "sample_masked_texel_empty", "sample_masked_compare", "sample_masked_compare_empty", "sample_texel_half", "sample_array_texel", "sample_array_texel_mip_half", "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler"):
                     bits = [r for r, _, _, _ in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
@@ -1520,10 +1661,28 @@ Out main(uint id : SV_VertexID) {
                 words += 4 * len(pixels)
                 expected = [((23 if x & 4 else 11,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11
                              else (17, 29, 43, 71)) for y in range(16) for x in range(16)]
-                for name in ("guarded_first_lane", "guarded_scalar"):
+                for name in ("guarded_first_lane", "guarded_scalar", "guarded_branch", "guarded_branch_skip"):
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
-                    if pixels != expected:
+                    comparison = [(11,) * 4 if pixel != (17, 29, 43, 71) else pixel for pixel in expected] if name == "guarded_branch_skip" else expected
+                    if pixels != comparison:
                         raise ValueError(f"{name}{suffix} read or empty-arm mismatch")
+                    words += 4 * len(pixels)
+                pixels = list(struct.iter_unpack("<4I", (trial / ("signed_minmax" + suffix)).read_bytes()))
+                expected_signed = [tuple(v & 0xffffffff for v in (min(x - 8, -2), max(x - 8, -2), x - 8, x - 8))
+                                   if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                   for y in range(16) for x in range(16)]
+                if pixels != expected_signed:
+                    raise ValueError(f"signed_minmax{suffix} signed comparison mismatch")
+                words += 4 * len(pixels)
+                for name, _, complement, empty in NESTED_GUARDS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected_nested = [
+                        ((31 if y & 1 else 11 if name.endswith("shared") else 25 if complement else 19,) * 4 if x & 4 and not empty else (11,) * 4)
+                        if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                        for y in range(16) for x in range(16)
+                    ]
+                    if pixels != expected_nested:
+                        raise ValueError(f"{name}{suffix} nested mask or restore mismatch")
                     words += 4 * len(pixels)
                 pixels = list(struct.iter_unpack("<4I", (trial / ("uniform_loop" + suffix)).read_bytes()))
                 rounds = 2 if clipped else 3

@@ -210,6 +210,103 @@ class DirectRaster(unittest.TestCase):
             self.assertEqual(result.returncode, 65, result.stderr)
             self.assertIn("uniform back edge", result.stderr)
 
+    def test_nested_exec_regions_keep_their_own_restore(self):
+        from tools.check_direct_raster import nested_guard_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for save, narrow in ((False, False), (True, False), (False, True), (True, True)):
+                for complement in (False, True):
+                    for invalid in (False, True):
+                        with self.subTest(save=save, narrow=narrow, complement=complement, invalid=invalid):
+                            source = Path(work) / "input.dxbc"
+                            output = Path(work) / f"{save}-{narrow}-{complement}-{invalid}.dxil"
+                            source.write_bytes(nested_guard_program(save, complement, bad_restore=invalid, wave32=narrow))
+                            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                            self.assertEqual(result.returncode, 65 if invalid else 0, result.stderr)
+                            self.assertEqual(output.exists(), not invalid)
+
+    def test_nested_cmpx_can_share_a_terminal_restore(self):
+        from tools.check_direct_raster import nested_guard_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source, output = Path(work) / "input.dxbc", Path(work) / "output.dxil"
+            source.write_bytes(nested_guard_program(shared_restore=True))
+            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.exists())
+
+    def test_nested_sample_regions_translate_both_mask_forms(self):
+        from tools.check_direct_raster import nested_sample_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for save, shared, gradients in ((False, False, False), (True, False, False), (False, True, False),
+                                            (False, False, True), (False, True, True)):
+                with self.subTest(save=save, shared=shared, gradients=gradients):
+                    source, output = Path(work) / "input.dxbc", Path(work) / f"{save}-{shared}-{gradients}.dxil"
+                    source.write_bytes(nested_sample_program(save, shared, gradients))
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+
+    def test_nested_heap_sample_uses_the_same_exec_guards(self):
+        from tools.check_direct_raster import nested_sample_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for deferred in (False, True):
+                with self.subTest(deferred=deferred):
+                    source, output = Path(work) / "input.dxbc", Path(work) / f"{deferred}.dxil"
+                    source.write_bytes(nested_sample_program(heap=True, descriptor_inside=deferred))
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+
+    def test_signed_minimum_and_maximum_use_the_vector_backend(self):
+        from tools.check_direct_raster import signed_minmax_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source, output = Path(work) / "input.dxbc", Path(work) / "output.dxil"
+            source.write_bytes(signed_minmax_program())
+            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.exists())
+
+    def test_guarded_cube_sample_preserves_the_inactive_lanes(self):
+        from tools.check_direct_raster import guarded_cube_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source, output = Path(work) / "input.dxbc", Path(work) / "output.dxil"
+            source.write_bytes(guarded_cube_program())
+            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(output.exists())
+
+    def test_guarded_scalar_branch_stays_inside_its_exec_region(self):
+        from tools.check_direct_raster import guarded_branch_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for name, options, valid in (("live", {}, True), ("skip", {"taken": False}, True),
+                                         ("escape", {"escaping": True}, False)):
+                with self.subTest(name=name):
+                    source, output = Path(work) / "input.dxbc", Path(work) / (name + ".dxil")
+                    source.write_bytes(guarded_branch_program(**options))
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 65, result.stderr)
+                    self.assertEqual(output.exists(), valid)
+
     def test_guarded_first_lane_checks_its_input_and_output_scope(self):
         from tools.check_direct_raster import guarded_first_lane_program, guarded_scalar_program
 

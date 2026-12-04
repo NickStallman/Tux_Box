@@ -92,7 +92,7 @@ struct SampleTexture {
         const bool uav = store || shader == "uav_texel";
         const bool comparison = shader == "sample_compare_zero";
         const bool array = shader.rfind("sample_array", 0) == 0;
-        const bool cube = shader == "sample_cube";
+        const bool cube = shader == "sample_cube" || shader == "sample_cube_guard";
         const bool array_mip = shader == "sample_array_texel_mip_half";
         const bool mipped = shader == "sample_heap_mip" || array_mip || shader.rfind("sample_masked", 0) == 0 || shader == "sample_bias" || shader == "sample_bias_zero" || shader == "sample_lod" ||
                             shader == "sample_grad" || shader == "sample_grad_half";
@@ -303,7 +303,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     const bool sampler_heap = shader == "sample_heap_sampler" || dynamic_sampler;
     const bool sample_constant = dynamic_sampler || shader == "sample_conditional" || shader == "sample_else" || shader.rfind("sample_array", 0) == 0 ||
                                  shader == "sample_grad" || shader == "sample_grad_half";
-    const bool indexed = shader == "sample_heap" || shader == "sample_heap_texel" || shader == "sample_heap_mip";
+    const bool indexed = shader == "sample_heap" || shader.rfind("sample_heap_nested", 0) == 0 || shader == "sample_heap_texel" || shader == "sample_heap_mip";
     const bool sampled = shader.rfind("sample_", 0) == 0;
     D3D12_STATIC_SAMPLER_DESC sampler{};
     D3D12_DESCRIPTOR_RANGE1 range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 1, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
@@ -679,6 +679,14 @@ int main() {
             full_and_clipped("sample_conditional");
             full_and_clipped("sample_else");
             full_and_clipped("sample_cube");
+            full_and_clipped("sample_cube_guard");
+            full_and_clipped("sample_nested_cmpx");
+            full_and_clipped("sample_nested_save");
+            full_and_clipped("sample_nested_shared");
+            full_and_clipped("sample_nested_grad");
+            full_and_clipped("sample_nested_grad_shared");
+            full_and_clipped("sample_heap_nested");
+            full_and_clipped("sample_heap_nested_load");
             full_and_clipped("sample_array");
             full_and_clipped("sample_array_texel");
             full_and_clipped("sample_array_texel_mip_half");
@@ -771,6 +779,13 @@ int main() {
             full_and_clipped("uniform_loop");
             full_and_clipped("guarded_first_lane");
             full_and_clipped("guarded_scalar");
+            full_and_clipped("signed_minmax");
+            full_and_clipped("guarded_branch");
+            full_and_clipped("guarded_branch_skip");
+            for (const char* shader : {"nested_guard_cmpx", "nested_guard_save", "nested_guard_cmpx_else",
+                                      "nested_guard_save_else", "nested_guard_empty", "nested_guard_save_empty",
+                                      "nested_guard_cmpx32", "nested_guard_save_else32", "nested_guard_shared"})
+                full_and_clipped(shader);
             full_and_clipped("complement_first_lane");
             full_and_clipped("survivor_intersection");
             full_and_clipped("survivor_first");

@@ -159,13 +159,26 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
     let latches = mesh_loop::latches(&em.insns);
     let mut active_loop = None;
     let mut guarded_first_lane = None;
+    let mut uniform_values = BTreeMap::new();
     let mut instructions = em.insns.iter().enumerate();
     while let Some((i, ins)) = instructions.next() {
         l.current = i;
+        // A shadow belongs to one straight-line EXEC region. Joins, loops and
+        // mask changes require a fresh proof for the lanes that now execute.
+        if forward.next() == Some(i)
+            || latches.contains_key(&i)
+            || ins.mnemonic.starts_with("s_cbranch_")
+            || ins.mnemonic == "s_branch"
+            || ins.mnemonic.starts_with("v_cmpx_")
+            || ins.dst.contains(&Opnd::ExecLo)
+        {
+            uniform_values.clear();
+        }
         if forward.next() == Some(i) {
             block = forward.enter(&mut l, block, &mut state)?;
         }
         if waterfall_skip.contains(&i) {
+            uniform_values.clear();
             continue;
         }
         if let Some((latch, header)) = active_loop
@@ -232,6 +245,15 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 block = inside;
             }
             continue;
+        }
+        let uniform_value = mesh_uniform::value(&mut l, block, ins, &state.defined, &uniform_values)?;
+        if let Some(Opnd::Vgpr(dst)) = ins.dst.first() {
+            let width = u32::from(crate::hlsl::heap_offsets::result_words(ins).max(1));
+            for r in u32::from(*dst)..u32::from(*dst) + width {
+                if let Ok(r) = u8::try_from(r) {
+                    uniform_values.remove(&r);
+                }
+            }
         }
         if branch::invalidates_condition(ins) {
             state.defined.remove(&Reg::Scc);
@@ -514,7 +536,9 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 if matches!(defined.get(&Reg::V(*src)), Some(Defined::WaveUniform | Defined::Word)) =>
             {
                 let mut value = l.body.read(Reg::V(*src), block);
-                if let Some((_, broadcast)) = guarded_first_lane.take_if(|(at, _)| *at == i) {
+                if let Some(&uniform) = uniform_values.get(src) {
+                    value = uniform;
+                } else if let Some((_, broadcast)) = guarded_first_lane.take_if(|(at, _)| *at == i) {
                     value = broadcast;
                 } else if defined.get(&Reg::V(*src)) != Some(&Defined::WaveUniform) && !waterfall_own.contains(&i) {
                     if forward.next().is_some() || active_loop.is_some() || !l.full_mesh_wave(block) {
@@ -666,6 +690,9 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
             }
             _ => l.raster_alu(block, ins, defined)?,
         };
+        if let (Some(value), [Opnd::Vgpr(dst)]) = (uniform_value, ins.dst.as_slice()) {
+            uniform_values.insert(*dst, value);
+        }
         let uniform = l.mesh_uniform_write(block, ins, defined);
         defined.insert(reg, if uniform { Defined::WaveUniform } else { Defined::Word });
         if branch::invalidates_condition(ins)
