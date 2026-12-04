@@ -474,13 +474,16 @@ pub(super) fn vector_arms(
     }
 
     let mask = super::kill::compare(l, block, compare, defined)?;
+    let writes_vcc = arms.iter().any(|arm| code[arm.clone()].iter().any(vertex_region::writes_vcc));
     let zero = l.dx.i32(0);
     let condition = l.compare(block, Predicate::Ne, mask, zero);
     let (yes, no) = branch::fork(l, block, condition);
     l.body.seal(no);
     let join = l.body.add_block();
-    defined.remove(&Reg::VccLo);
-    defined.remove(&Reg::VccHi);
+    if writes_vcc {
+        defined.remove(&Reg::VccLo);
+        defined.remove(&Reg::VccHi);
+    }
     let mut results = [defined.clone(), defined.clone()];
     let mut scalar_writes = BTreeSet::new();
     for ((arm, path), defs) in arms.into_iter().zip([yes, no]).zip(&mut results) {
@@ -503,10 +506,13 @@ pub(super) fn vector_arms(
     }
     let [mut left, right] = results;
     branch::merge_defs(&mut left, &right, &BTreeSet::new(), false);
-    // A lane cannot infer the wave's final VCC or the nonempty SCC from
-    // the arm it took. A later scalar branch must establish its predicate.
+    // CMPX leaves VCC intact. A conditional VCC write or the nonempty SCC
+    // cannot be inferred from this vertex's arm after reconvergence.
     left.retain(|reg, _| !scalar_writes.contains(reg));
-    left.remove(&Reg::VccLo);
+    if writes_vcc {
+        left.remove(&Reg::VccLo);
+        left.remove(&Reg::VccHi);
+    }
     left.remove(&Reg::Scc);
     *defined = left;
     l.body.seal(join);

@@ -52,6 +52,86 @@ class DirectCompute(unittest.TestCase):
 
 
 class DirectRaster(unittest.TestCase):
+    def test_vertex_cmpx_preserves_only_unwritten_vcc(self):
+        from tools.check_direct_raster import flat_heap_texel_vertex_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for clobber in (False, True):
+                with self.subTest(clobber=clobber):
+                    source = Path(work) / "vertex.dxbc"
+                    source.write_bytes(flat_heap_texel_vertex_program(clobber))
+                    output = Path(work) / f"{clobber}.dxil"
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65 if clobber else 0, result.stderr)
+                    self.assertEqual(output.exists(), not clobber)
+
+    def test_vertex_narrowing_regions_share_only_the_enclosing_restore(self):
+        from tools.check_direct_raster import shared_heap_texel_vertex_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "vertex.dxbc"
+            source.write_bytes(shared_heap_texel_vertex_program())
+            result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "vertex.dxil"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("early_restore", "clobber"):
+                with self.subTest(name=name):
+                    source.write_bytes(shared_heap_texel_vertex_program(**{name: True}))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65, result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_vertex_readonly_regions_preserve_mask_and_scalar_lifetimes(self):
+        from tools.check_direct_raster import guarded_heap_texel_vertex_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "vertex.dxbc"
+            for nested in (False, True):
+                for deferred in (False, True):
+                    with self.subTest(nested=nested, deferred=deferred):
+                        source.write_bytes(guarded_heap_texel_vertex_program(nested, deferred))
+                        output = Path(work) / f"{nested}-{deferred}.dxil"
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(output.exists())
+            for name, options in (("mask", dict(invalid_mask=True)), ("scalar", dict(escape_scalar=True))):
+                with self.subTest(name=name):
+                    source.write_bytes(guarded_heap_texel_vertex_program(**options))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65, result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_vertex_heap_texture_loads_require_a_complete_descriptor(self):
+        from tools.check_direct_raster import heap_texel_vertex_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "vertex.dxbc"
+            for mip in (False, True):
+                for sparse in (False, True):
+                    with self.subTest(mip=mip, sparse=sparse):
+                        source.write_bytes(heap_texel_vertex_program(mip, sparse))
+                        output = Path(work) / f"{mip}-{sparse}.dxil"
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(output.exists())
+            for name, options in (("short", dict(short_descriptor=True)),
+                                  ("clobbered", dict(clobber=True)), ("packed", dict(packed=True))):
+                with self.subTest(name=name):
+                    source.write_bytes(heap_texel_vertex_program(**options))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65, result.stderr)
+                    self.assertFalse(output.exists())
+
     def test_vertex_and_pixel_comparison_matches_standalone(self):
         from tools.check_direct_raster import programs
 
@@ -70,7 +150,8 @@ class DirectRaster(unittest.TestCase):
                         profile = folder / (name + ".profile")
                         source.write_bytes(program)
                         subprocess.run([compiler, source, "--dxil-out", direct, "--profile-out", profile], check=True)
-                        stage = "vs" if name.endswith("vertex") else "gs" if name.endswith("geometry") else "ps"
+                        vertex = name.endswith("vertex") or name.startswith("heap_texel_vertex")
+                        stage = "vs" if vertex else "gs" if name.endswith("geometry") else "ps"
                         self.assertEqual(profile.read_text(), stage + "_6_6")
                         comparison = subprocess.run([compiler, source, "--hlsl-out", folder / (name + ".hlsl"),
                                                      "--dxil-out", sidecar], capture_output=True, text=True)
@@ -195,6 +276,149 @@ class DirectRaster(unittest.TestCase):
             result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
             self.assertEqual(result.returncode, 65, result.stderr)
             self.assertIn("unbound raster operand Vgpr(99)", result.stderr)
+
+    def test_pixel_scalar_counted_loops_preserve_their_entry_state(self):
+        from tools.check_direct_raster import COUNTED_LOOPS, counted_loop_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for name, rounds, scc1, full, explicit in COUNTED_LOOPS:
+                with self.subTest(name=name):
+                    source = Path(work) / "input.dxbc"
+                    output = Path(work) / (name + ".dxil")
+                    source.write_bytes(counted_loop_program(rounds, scc1, full, explicit_exec=explicit))
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+            source.write_bytes(counted_loop_program(clobber_mask=True))
+            result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "bad.dxil"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 65, result.stderr)
+            self.assertFalse((Path(work) / "bad.dxil").exists())
+
+    def test_pixel_scalar_loops_load_and_sample_with_stable_bindings(self):
+        from tools.check_direct_raster import COUNTED_RESOURCE_LOOPS, counted_resource_loop_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "input.dxbc"
+            for name, kind, full, explicit in COUNTED_RESOURCE_LOOPS:
+                with self.subTest(name=name):
+                    source.write_bytes(counted_resource_loop_program(kind, full, explicit_exec=explicit))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+            for name, data in (
+                ("descriptor", counted_resource_loop_program(clobber_descriptor=True)),
+                ("implicit_coverage", counted_resource_loop_program("implicit", False)),
+            ):
+                with self.subTest(name=name):
+                    source.write_bytes(data)
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65, result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_nested_predication_accepts_scalar_selected_lane_masks(self):
+        from tools.check_direct_raster import MASK_SELECTIONS, selected_mask_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "input.dxbc"
+            for name, condition, invert, narrow, empty in MASK_SELECTIONS:
+                with self.subTest(name=name):
+                    source.write_bytes(selected_mask_program(condition, invert, narrow, empty))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+            source.write_bytes(selected_mask_program(condition=None))
+            output = Path(work) / "undefined-condition.dxil"
+            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 65, result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_nested_sampling_accepts_heap_samplers_and_explicit_lod(self):
+        from tools.check_direct_raster import nested_sample_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "input.dxbc"
+            for name, options in (
+                ("heap", dict(heap_sampler=True)),
+                ("heap_inside", dict(heap_sampler=True, sampler_inside=True)),
+                ("heap_gradient", dict(heap_sampler=True, gradients=True)),
+                ("lod", dict(lod=True)),
+            ):
+                with self.subTest(name=name):
+                    source.write_bytes(nested_sample_program(**options))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+
+    def test_unskipped_inner_masks_reconverge_inside_the_outer_arm(self):
+        from tools.check_direct_raster import unskipped_nested_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "input.dxbc"
+            for narrow in (False, True):
+                for empty in (False, True):
+                    with self.subTest(narrow=narrow, empty=empty):
+                        source.write_bytes(unskipped_nested_program(narrow, empty))
+                        output = Path(work) / f"{narrow}-{empty}.dxil"
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(output.exists())
+                source.write_bytes(unskipped_nested_program(narrow, escape=True))
+                output = Path(work) / f"escape-{narrow}.dxil"
+                result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 65, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_guarded_vcc_requires_uniform_inputs_and_its_own_exec_guard(self):
+        from tools.check_direct_raster import GUARDED_VCCS, guarded_vcc_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "input.dxbc"
+            for name, taken, narrow, empty in GUARDED_VCCS:
+                with self.subTest(name=name):
+                    source.write_bytes(guarded_vcc_program(taken, narrow, empty))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+            for narrow in (False, True):
+                for name, options in (("varying", dict(varying=True)), ("escape", dict(escape=True))):
+                    with self.subTest(narrow=narrow, name=name):
+                        source.write_bytes(guarded_vcc_program(wave32=narrow, **options))
+                        output = Path(work) / f"{name}-{narrow}.dxil"
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65, result.stderr)
+                        self.assertFalse(output.exists())
+
+    def test_predicated_immediate_scalar_comparison_defines_scc(self):
+        from tools.check_direct_raster import guarded_branch_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "input.dxbc"
+            for taken in (False, True):
+                with self.subTest(taken=taken):
+                    source.write_bytes(guarded_branch_program(taken, immediate=True))
+                    output = Path(work) / f"{taken}.dxil"
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
 
     def test_pixel_loop_rejects_varying_induction(self):
         from tools.check_direct_raster import uniform_loop_program

@@ -64,6 +64,93 @@ def uniform_loop_program(increment=0x4a121281):
                    user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
 
 
+def counted_loop_program(rounds=3, scc1=False, whole_quad=True, clobber_mask=False, explicit_exec=True):
+    # A scalar counter controls a per-pixel integer accumulation. The branch
+    # around the body also checks the zero-trip path and the loop's exit phis.
+    code = [0xbea8047e] if explicit_exec else []
+    if whole_quad:
+        code += [0xbefe0a7e]
+    code += [0x7e0c0f02, 0x7e000280, 0xbe9e0380, 0xbe9f0380 | rounds, 0xbf06801f, 0xbf850000]
+    skip = len(code) - 1
+    head = len(code)
+    if clobber_mask:
+        code += [0xbea80380]
+    code += [0x801e811e, 0x4a000d00, 0xbf071f1e if scc1 else 0xbf061f1e]
+    latch = len(code)
+    code += [(0xbf850000 if scc1 else 0xbf840000) | ((head - latch - 1) & 0xffff)]
+    code[skip] |= len(code) - skip - 1
+    code += ([0xbefe0428] if explicit_exec else []) + [0x7e12021e, 0xf800180f, 0x09000900, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
+COUNTED_LOOPS = tuple(
+    (f"counted_{'scc1' if scc1 else 'scc0'}_{mode}_{rounds}", rounds, scc1, full, explicit)
+    for scc1 in (False, True) for mode, full, explicit in (("plain", False, False), ("covered", False, True), ("full", True, True))
+    for rounds in (0, 1, 3)
+)
+COUNTED_RESOURCE_LOOPS = tuple(
+    (f"{'counted_cbv' if kind == 'cbv' else 'sample_counted_' + kind}_{mode}", kind, full, explicit)
+    for kind in ("cbv", "lz", "l", "d", "implicit", "mix", "survivor_mix", "survivor_lz")
+    for mode, full, explicit in (("plain", False, False), ("covered", False, True), ("full", True, True))
+    if full or kind not in ("implicit", "mix", "survivor_mix", "survivor_lz")
+)
+
+
+def counted_resource_loop_program(kind="cbv", whole_quad=True, clobber_descriptor=False, explicit_exec=True):
+    survivors = kind.startswith("survivor_")
+    if survivors:
+        kind = kind.removeprefix("survivor_")
+    # Change the scalar byte offset on every trip and accumulate both loaded
+    # words. Sampling variants accumulate three explicit-LOD/gradient results.
+    if kind == "cbv":
+        header = [0xbe890380, 0xf4080104, 0xfa000000]
+        body = [0x8f20821e, 0xf4240402, 0x40000000, 0xbf8cc07f,
+                0xd5250000, 0x02002100, 0xd5250001, 0x02002301]
+        user, used, bindings = [[3, 0, 1, 5, 8]], [[0x302, 0, 5, 0, 0x804]], [[2, 1, 5, 5]]
+        output = [0xf800180f, 0x01000100]
+    else:
+        sample_at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
+        header = list(SAMPLER_PIXEL_CODE[:sample_at])
+        body = [0xf09c0108, 0x00a10704]
+        if kind == "l":
+            header += [0x7e0c0280]  # v6 = LOD 0
+            body = [0xf0900108, 0x00a10704]
+        elif kind == "d":
+            header += [0x7e1002f0, 0x7e120280, 0x7e140280, 0x7e1602f0, 0x7e180304, 0x7e1a0305]
+            body = [0xf0880108, 0x00a10708]
+        elif kind in ("implicit", "mix"):
+            body = [0xf0800108, 0x00a10704]
+        body += [0xbf8c3f70]
+        if kind == "mix":
+            header += [0x7e1402ff, 0x4000]  # The low half in v10 is 2.0.
+            body += [0xcc200000, 0x14021507]  # v0 += v7 * f16(v10)
+        else:
+            body += [0x06000f00]
+        user, used, bindings = SAMPLER_PIXEL_USER, SAMPLER_PIXEL_USED, SAMPLER_PIXEL_RESOURCES
+        output = [0xf8001801, 0]
+    code = [0xbea8047e] if explicit_exec else []
+    if survivors:
+        # Kill even X, retain the survivor coverage, then expand its quads.
+        code += [0x7e1c0f02, 0x361c1c81, 0x7da41c80, 0x8aa87e28, 0xbf840000, 0xbefe0428]
+    if whole_quad:
+        code += [0xbefe0a7e]
+    code += [*header, 0xbe9e0380, 0x7e000280, 0x7e020280]
+    head = len(code)
+    if clobber_descriptor:
+        code += [0xbe840380]
+    code += [*body, 0x801e811e, 0xbf06831e]
+    latch = len(code)
+    code += [0xbf840000 | ((head - latch - 1) & 0xffff)]
+    code += ([0xbefe0428] if explicit_exec else []) + [*output, 0xbf810000]
+    if survivors:
+        code[5] |= len(code) - 6
+        code += [0xbefe0428, 0xf8001890, 0, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15 if kind == "cbv" else 1, 0)], enabled=0x102,
+                   user=user, used=used, bindings=bindings)
+
+
 def guarded_scalar_program(export_value=()):
     # Quads with x & 4 clear skip both the scalar write and its vector use.
     code = (0xbe94047e, 0x7e0c0f02, 0x360c0c84, 0x7e10028b, 0x7daa0c80, 0xbf880002,
@@ -71,15 +158,67 @@ def guarded_scalar_program(export_value=()):
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
 
 
-def guarded_branch_program(taken=True, escaping=False):
+def guarded_branch_program(taken=True, escaping=False, immediate=False):
     # Only quads with X bit two set execute the scalar comparison and branch.
     # The skipped branch must preserve v8's incoming value of eleven.
-    inner = (0xbe800397 if taken else 0xbe80038b, 0xbf069700,
+    inner = (0xbe800397 if taken else 0xbe80038b, 0xb4800017 if immediate else 0xbf069700,
              0xbf840001 if not escaping else 0xbf840003, 0x7e100200, 0xbefd0380)
     code = (0xbe94047e, 0x7e0c0f02, 0x360c0c84, 0x7e10028b, 0x7daa0c80, 0xbf880005,
             *inner, 0xbefe0414, 0xf800180f, 0x08080808, 0xbf810000)
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
+MASK_SELECTIONS = tuple(
+    (f"mask_select_{int(condition)}_{int(invert)}_{int(narrow)}_{int(empty)}", condition, invert, narrow, empty)
+    for condition in (False, True) for invert in (False, True) for narrow in (False, True) for empty in (False, True)
+)
+GUARDED_VCCS = tuple(
+    (f"guarded_vcc_{int(taken)}_{int(narrow)}_{int(empty)}", taken, narrow, empty)
+    for taken in (False, True) for narrow in (False, True) for empty in (False, True)
+)
+
+
+def guarded_vcc_program(taken=True, wave32=False, empty=False, varying=False, escape=False):
+    # Uniform data creates a predicate relative to selected lanes. A branch
+    # may consume it only while the matching EXECZ guard proves nonempty EXEC.
+    code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty else 0x360c0c84,
+            0x7e10028b, 0xbea8047e, 0x7daa0c80, 0xbf880000,
+            0xbe860397 if taken else 0xbe86038b, 0xd4c20000,
+            0x02012f07 if varying else 0x02012e06, 0x87ea007e]
+    if not escape:
+        code += [0xbf860001, 0x7e100297, 0xbf800000]
+    code[6] |= len(code) - 7
+    code += [0xbefe0428]
+    if escape:
+        code += [0xbf860001, 0x7e100297]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbefe0428: 0xbefe0328, 0x87ea007e: 0x876a007e}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def selected_mask_program(condition=True, invert=False, wave32=False, empty=False):
+    # A scalar condition and a lane predicate build one mask. Its complement
+    # may include other lanes, so SAVEEXEC must intersect it with the parent.
+    code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty else 0x360c0c84,
+            0x360e0e81, 0x7e10028b, 0xbea8047e, 0x7daa0c80, 0xbf880000,
+            0xbe860380 if condition else 0xbe860381, 0xbf800000 if condition is None else 0xbf068006, 0x8580807e,
+            0x7d8a0e80, 0x88806a00]
+    if invert:
+        code += [0x8980c100]
+    code += [0xbeaa2400, 0xbf880001, 0x7e100297, 0xbefe042a]
+    code[7] |= len(code) - 8
+    code += [0xbefe0428, 0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0x8580807e: 0x8500807e, 0x88806a00: 0x88006a00,
+                 0x8980c100: 0x8900c100, 0xbeaa2400: 0xbeaa3c00, 0xbefe042a: 0xbefe032a,
+                 0xbefe0428: 0xbefe0328}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
 
 
 def guarded_cube_program():
@@ -92,6 +231,27 @@ def guarded_cube_program():
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302,
                    user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+
+
+def unskipped_nested_program(wave32=False, empty=False, escape=False):
+    # The outer arm can be skipped. Its inner if/else always executes its
+    # scalar mask instructions, including comparisons into an SGPR pair.
+    code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty else 0x360c0c84,
+            0x360e0e81, 0x7e10028b, 0x7e120291, 0x7e140297,
+            0xbea8047e, 0x7daa0c80, 0xbf880000, 0xbe860397, 0xbeaa047e, 0x7daa0e80,
+            0xd4c20000, 0x02020e81, 0xd5010008, 0x00021509,
+            0x8afe7e2a, 0xd4c20000, 0x02020e80, 0xd5010008, 0x0002130a, 0xbefe042a]
+    code[9] |= len(code) - 10
+    code += [0xbefe0428]
+    if escape:
+        code += [0xd5010008, 0x00021509]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbeaa047e: 0xbeaa037e, 0x8afe7e2a: 0x8a7e7e2a,
+                 0xbefe042a: 0xbefe032a, 0xbefe0428: 0xbefe0328}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
 
 
 NESTED_GUARDS = (
@@ -138,7 +298,8 @@ def nested_guard_program(saveexec=False, complement=False, empty=False, bad_rest
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
 
 
-def nested_sample_program(saveexec=False, shared_restore=False, gradients=False, heap=False, descriptor_inside=False):
+def nested_sample_program(saveexec=False, shared_restore=False, gradients=False, heap=False, descriptor_inside=False,
+                          heap_sampler=False, sampler_inside=False, lod=False):
     # Coordinates are established before either mask. The inner sample uses
     # implicit LOD and leaves every lane outside both selections at eleven.
     sample_at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
@@ -146,6 +307,16 @@ def nested_sample_program(saveexec=False, shared_restore=False, gradients=False,
     if heap:
         header = (0xbe800309, 0xbe810380, 0x8f028508, 0xf40c0100, 0x04000000, *SAMPLER_PIXEL_CODE[4:sample_at])
     deferred = []
+    if heap_sampler:
+        header = (0xbe82030a, 0xbe830380, *SAMPLER_PIXEL_CODE[:4],
+                  *SAMPLER_PIXEL_CODE[SAMPLER_PIXEL_CODE.index(0x7e0802ff):sample_at])
+        sampler = (0xf4080501, 0xfa000010)
+        if sampler_inside:
+            deferred.extend(sampler)
+        else:
+            header = (*header[:6], *sampler, *header[6:])
+    if lod:
+        header = (*header, 0x7e200304, 0x7e220305, 0x7e240280)
     if heap and descriptor_inside:
         deferred, header = header[3:5], (*header[:3], *header[5:])
     code = [*header, 0x7e0c0f02, 0x7e0e0f03, 0x360c0c84,
@@ -158,6 +329,8 @@ def nested_sample_program(saveexec=False, shared_restore=False, gradients=False,
         # Explicit derivatives precede coordinates: dX=(.5,0), dY=(0,.5).
         sample = [0x7e1002f0, 0x7e120280, 0x7e140280, 0x7e1602f0,
                   0x7e180304, 0x7e1a0305, 0xf0880108, 0x00a10708]
+    elif lod:
+        sample = [0xf0900108, 0x00a10710]
     code += [0xbf880000, *deferred, *sample, 0xbf8c3f70, 0x7e1c0307]
     code[inner_skip] |= len(code) - inner_skip - 1
     if not shared_restore:
@@ -169,6 +342,9 @@ def nested_sample_program(saveexec=False, shared_restore=False, gradients=False,
         user = [[0, 0, 1, 500, 8], [5, 0, 1, 0, 9]]
         used = [[2, 0, 500, 0, 0x804], [0x401, 0, 0, 0, 0]]
         bindings, features = [[2, 0, 500, 500], [1, 0, 0, 0]], 1 << 25
+    if heap_sampler:
+        user = [*SAMPLER_PIXEL_USER, [6, 0, 1, 0, 10]]
+        used, bindings, features = SAMPLER_PIXEL_USED[:1], SAMPLER_PIXEL_RESOURCES[:1], 1 << 26
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302,
                    user=user, used=used, bindings=bindings, features=features)
@@ -335,6 +511,125 @@ def heap_vertex_program(code):
                    bindings=[[2, 0, 500, 500]], features=1 << 25)
 
 
+def heap_texel_vertex_program(mip=False, sparse=False, short_descriptor=False, clobber=False, packed=False):
+    # VertexID addresses a float4 position in a heap Texture1D. Two sparse
+    # loads exercise the channel packing independently from the full load.
+    code = [0xbe800309, 0xbe810380, 0x8f028508,
+            0xf4080400 if short_descriptor else 0xf40c0400, 0x04000000]
+    if mip:
+        code += [0x7e020281]
+    if clobber:
+        code += [0xbe970380]
+    op = 0xf0041000 if mip else 0xf0001000
+    flags = 1 << 30 if packed else 0
+    if sparse:
+        code += [op | 0x500, 0x00040400 | flags, op | 0xa00, 0x00040600 | flags]
+    else:
+        code += [op | 0xf00, 0x00040400 | flags]
+    code += [0xbf8c3f70, 0xf80008cf, 0x07050604 if sparse else 0x07060504, 0xbf810000]
+    return heap_vertex_program(code)
+
+
+def flat_heap_texel_vertex_program(clobber_vcc=False):
+    body = [0x7e020281, *([0x7d840080] if clobber_vcc else [])]
+    code = [0xbe8c0309, 0xbe8d0380, 0x8f0e8508, 0xf40c0406, 0x1c000000,
+            0x7e020280, 0x7d840082, 0xbea8047e, 0x7da40081,
+            0xbf880000 | len(body), *body, 0xbefe0428,
+            0xf0041f00, 0x00040400, 0xbf8c3f70, 0x020a0af2,
+            0xf80008cf, 0x07060504, 0xbf810000]
+    return heap_vertex_program(code)
+
+
+def shared_heap_texel_vertex_program(early_restore=False, clobber=False):
+    # All narrowing EXECZ edges share the outer restore. The initial load
+    # supplies the position of vertices which skip either selected region.
+    code = [0xbe8c0309, 0xbe8d0380, 0x8f0e8508, 0xf40c0406, 0x1c000000,
+            0xf0001f00, 0x00040400, 0xbf8c3f70, 0x7d840082,
+            0xd4c20000, 0x02020081, 0xbea82400, 0xbf880000]
+    outer = len(code) - 1
+    code += [0xbeaa047e, 0x7da40081, 0xbf880000]
+    inner = len(code) - 1
+    code += [0x7e020281, 0xf0041f00, 0x00040400, 0xbf8c3f70]
+    if clobber:
+        code += [0xbea90380]
+    code[inner] |= len(code) - inner - 1
+    if early_restore:
+        # Restoring the ancestor mask before its join would reactivate
+        # vertices which skipped this parent arm.
+        code += [0xbefe0428, 0x7e020280]
+    code[outer] |= len(code) - outer - 1
+    # CMPX changes EXEC only. The original VCC still selects vertex 2's Y.
+    code += [0xbefe0428, 0x020a0af2, 0xf80008cf, 0x07060504, 0xbf810000]
+    return heap_vertex_program(code)
+
+
+def guarded_heap_texel_vertex_program(nested=False, deferred=False, invalid_mask=False, escape_scalar=False):
+    descriptor = [0xf40c0406, 0x1c000000]
+    code = [0xbe8c0309, 0xbe8d0380, 0x8f0e8508]
+    if not deferred:
+        code += descriptor
+    code += [0xd4c20000, 0x02020081, 0xbea82400, 0xbf880000]
+    first_skip = len(code) - 1
+    code += [*(descriptor if deferred else []), 0x7e020281, 0xf0041f00, 0x00040400, 0xbf8c3f70]
+    if invalid_mask:
+        code += [0xbea90380]
+    code[first_skip] |= len(code) - first_skip - 1
+    code += [0x8afe7e28, 0xbf880000]
+    other_skip = len(code) - 1
+    if nested:
+        code += [0xbeaa047e, 0x7da40082, 0xbf880000]
+        inner_skip = len(code) - 1
+        code += [*(descriptor if deferred else []), 0xf0001f00, 0x00040400, 0xbf8c3f70]
+        code[inner_skip] |= len(code) - inner_skip - 1
+        code += [0x8afe7e2a, 0xbf880000]
+        inner_other = len(code) - 1
+        code += [*(descriptor if deferred else []), 0xf0001f00, 0x00040400, 0xbf8c3f70]
+        code[inner_other] |= len(code) - inner_other - 1
+        code += [0xbefe042a]
+    else:
+        code += [*(descriptor if deferred else []), 0xf0001f00, 0x00040400, 0xbf8c3f70]
+    code[other_skip] |= len(code) - other_skip - 1
+    code += [0xbefe0428]
+    if escape_scalar:
+        code += [0xbf840001, 0xbf800000]
+    code += [0xf80008cf, 0x07060504, 0xbf810000]
+    return heap_vertex_program(code)
+
+
+def vertex_texel_programs():
+    shaders = {}
+    for mip in (False, True):
+        for sparse in (False, True):
+            name = "heap_texel_vertex" + ("_sparse" if sparse else "") + ("_mip" if mip else "")
+            shaders[name] = heap_texel_vertex_program(mip, sparse)
+    for nested in (False, True):
+        for deferred in (False, True):
+            name = "heap_texel_vertex_guarded" + ("_nested" if nested else "") + ("_deferred" if deferred else "")
+            shaders[name] = guarded_heap_texel_vertex_program(nested, deferred)
+    shaders["heap_texel_vertex_shared"] = shared_heap_texel_vertex_program()
+    shaders["heap_texel_vertex_guarded_flat"] = flat_heap_texel_vertex_program()
+    return shaders
+
+
+def vertex_texel_reference(name):
+    mip = "(id == 1 ? 1 : 0)" if "guarded" in name or name.endswith("shared") else "1" if name.endswith("mip") else "0"
+    return ("cbuffer Choice : register(b500) { uint index; };\n"
+            "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+            "    Texture1D<float4> tex = ResourceDescriptorHeap[index];\n"
+            f"    return tex.Load(int2(id, {mip}));\n"
+            "}\n")
+
+
+def vertex_texel_expected(name, clipped):
+    mip = name.endswith(("mip", "shared")) or "guarded" in name
+    right = (-.5 if clipped else 1) if mip else (.5 if clipped else 3)
+    span = 8 * (right + 1)
+    return b"".join(struct.pack("<4f", 6, 6, 6, 6)
+                    if (not clipped or 3 <= x < 11 and 3 <= y < 11) and (x + .5) / span + (y + .5) / 32 < 1
+                    else struct.pack("<4I", 17, 29, 43, 71)
+                    for y in range(16) for x in range(16))
+
+
 def raw_vertex_root(kind=3, visibility=1, flags=0):
     return struct.pack("<12I", 2, 1, 24, 0, 0, flags, kind, visibility, 36, 11, 5, 0)
 
@@ -452,6 +747,7 @@ def programs(packed=False):
         shaders["unorm_vertex"] = raw_vertex_program(packed_position="unorm")
         shaders["raw_vertex"] = raw_vertex_program()
         shaders["heap_raw_vertex"] = heap_vertex_program(heap_vertex_code())
+        shaders.update(vertex_texel_programs())
         descriptor = heap_vertex_code()[:5]
         for name, read in (("heap_float_vertex", (0xe00c2000, 0x80040400, 0xbf8c3f70)),
                            ("heap_uint_vertex", (0xe0002000, 0x80040800, 0xbf8c3f70,
@@ -561,6 +857,10 @@ def programs(packed=False):
         shaders["sample_nested_shared"] = nested_sample_program(shared_restore=True)
         shaders["sample_nested_grad"] = nested_sample_program(gradients=True)
         shaders["sample_nested_grad_shared"] = nested_sample_program(shared_restore=True, gradients=True)
+        shaders["sample_heap_sampler_nested"] = nested_sample_program(heap_sampler=True)
+        shaders["sample_heap_sampler_nested_load"] = nested_sample_program(heap_sampler=True, sampler_inside=True)
+        shaders["sample_heap_sampler_nested_grad"] = nested_sample_program(heap_sampler=True, gradients=True)
+        shaders["sample_nested_lod"] = nested_sample_program(lod=True)
         shaders["sample_heap_nested"] = nested_sample_program(heap=True)
         shaders["sample_heap_nested_load"] = nested_sample_program(heap=True, descriptor_inside=True)
         shaders["sample_cube"] = program(0, cube, [(*position[:-1], 3)], [(*target[:5], 1, 0)], enabled=0x302,
@@ -1118,11 +1418,24 @@ def programs(packed=False):
                      0x7e100200, 0xbefe0414, 0xf800180f, 0x08080808, 0xbf810000)
         shaders["complement_first_lane"] = program(0, alternate, [(*position[:-1], 1)], [target], enabled=0x102)
         shaders["uniform_loop"] = uniform_loop_program()
+        for name, rounds, scc1, full, explicit in COUNTED_LOOPS:
+            shaders[name] = counted_loop_program(rounds, scc1, full, explicit_exec=explicit)
+        for name, kind, full, explicit in COUNTED_RESOURCE_LOOPS:
+            shaders[name] = counted_resource_loop_program(kind, full, explicit_exec=explicit)
         shaders["guarded_first_lane"] = guarded_first_lane_program()
         shaders["signed_minmax"] = signed_minmax_program()
         shaders["guarded_scalar"] = guarded_scalar_program()
         shaders["guarded_branch"] = guarded_branch_program()
         shaders["guarded_branch_skip"] = guarded_branch_program(taken=False)
+        shaders["guarded_cmpk"] = guarded_branch_program(immediate=True)
+        shaders["guarded_cmpk_skip"] = guarded_branch_program(taken=False, immediate=True)
+        for name, taken, narrow, empty in GUARDED_VCCS:
+            shaders[name] = guarded_vcc_program(taken, narrow, empty)
+        for name, condition, invert, narrow, empty in MASK_SELECTIONS:
+            shaders[name] = selected_mask_program(condition, invert, narrow, empty)
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"unskipped_mask_{int(narrow)}_{int(empty)}"] = unskipped_nested_program(narrow, empty)
         for name, save, complement, empty in NESTED_GUARDS:
             shaders[name] = nested_guard_program(save, complement, empty, wave32=name.endswith("32"), shared_restore=name.endswith("shared"))
         shaders["covered_subset_kill"] = uniform_subset_kill_program(expand=False)
@@ -1191,7 +1504,7 @@ def programs(packed=False):
 
 def draw(args, layout):
     packed = layout == "packed"
-    sampling = layout == "sampling"
+    sampling = layout in ("sampling", "sampler_heap")
     work = args.work / layout
     work.mkdir()
     words = 0
@@ -1210,12 +1523,21 @@ def draw(args, layout):
                         continue
                 elif layout == "depth" or name.endswith("geometry") or name.startswith("sample_") != sampling:
                     continue
+            if sampling and name != "vertex":
+                heap_sampler = name.startswith("sample_heap_sampler") or name in ("sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler")
+                if heap_sampler != (layout == "sampler_heap"):
+                    continue
             source = trial / (name + ".dxbc")
             source.write_bytes(data)
             unsigned = trial / (name + ".dxil")
             subprocess.run([args.emitter, source, "--dxil-out", unsigned], check=True)
             subprocess.run([args.dxv, unsigned, "-o", trial / (name + ".cso")], check=True)
-            if name in ("swizzle_selected", "interleaved", "raw_rgb10a2", "raw_unorm8", "raw_unorm16", "raw_snorm16"):
+            if name.startswith("heap_texel_vertex"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(vertex_texel_reference(name))
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "vs_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("counted_", "sample_counted_", "mask_select_", "unskipped_mask_", "guarded_vcc_", "guarded_cmpk", "sample_heap_sampler_nested", "sample_nested_lod")) or name in ("swizzle_selected", "interleaved", "raw_rgb10a2", "raw_unorm8", "raw_unorm16", "raw_snorm16"):
                 reference = trial / (name + ".hlsl")
                 compiled = "swizzle_reference" if name == "swizzle_selected" else name + "_reference"
                 subprocess.run([args.emitter, source, "--hlsl-out", reference], check=True)
@@ -1306,6 +1628,24 @@ Out main(uint id : SV_VertexID) {
                         if actual != expected:
                             raise ValueError(f"{path.name} pixel {(x, y)}: {actual} != {expected}")
             return words, max_error, depth_pixels, stencil_export
+        if layout == "sampler_heap":
+            for clipped in (False, True):
+                suffix = "_clipped.bin" if clipped else "_full.bin"
+                for name in ("sample_heap_sampler", "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler",
+                             "sample_heap_sampler_nested", "sample_heap_sampler_nested_load", "sample_heap_sampler_nested_grad"):
+                    actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
+                    sampled = 0x40000000 if clipped else 0x3fc00000
+                    expected = [(sampled if not name.startswith("sample_heap_sampler_nested") or x & 4 and y & 1 else 11)
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else 17
+                                for y in range(16) for x in range(16)]
+                    if name.startswith("sample_heap_sampler_nested"):
+                        reference = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes())]
+                        if actual != reference:
+                            raise ValueError(f"{name}{suffix} heap sampler differs from DXC")
+                    if actual != expected:
+                        raise ValueError(f"{name}{suffix} heap sampler differs from CPU")
+                    words += len(actual)
+            return words, max_error, depth_pixels, stencil_export
         if sampling:
             for clipped in (False, True):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
@@ -1348,6 +1688,16 @@ Out main(uint id : SV_VertexID) {
                 if guarded != expected_guarded:
                     raise ValueError(f"sample_cube_guard{suffix} selected or inactive value mismatch")
                 words += len(expected_guarded)
+                for name in ("sample_nested_lod",):
+                    actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
+                    sampled = 0x40000000 if clipped and name.startswith("sample_heap_sampler") else 0x3fc00000
+                    expected = [(sampled if x & 4 and y & 1 else 11)
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else 17
+                                for y in range(16) for x in range(16)]
+                    reference = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes())]
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} predicated sampler differs from CPU or DXC")
+                    words += len(actual)
                 for name in ("sample_nested_cmpx", "sample_nested_save", "sample_nested_shared", "sample_nested_grad", "sample_nested_grad_shared", "sample_heap_nested", "sample_heap_nested_load"):
                     actual = [r for r, _, _, _ in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
                     expected_nested = [((0x3f800000 if name.startswith("sample_heap_nested") and clipped else 0x3fc00000) if x & 4 and y & 1 else 11)
@@ -1356,8 +1706,22 @@ Out main(uint id : SV_VertexID) {
                     if actual != expected_nested:
                         raise ValueError(f"{name}{suffix} nested sample or inactive pixel mismatch")
                     words += len(actual)
+                for name, kind, _, _ in COUNTED_RESOURCE_LOOPS:
+                    if kind == "cbv":
+                        continue
+                    actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
+                    expected = [(0x41100000 if kind.endswith("mix") else 0x40900000)
+                                if (not clipped or 3 <= x < 11 and 3 <= y < 11)
+                                and (not kind.startswith("survivor_") or x & 1) else 17
+                                for y in range(16) for x in range(16)]
+                    reference = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes())]
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} scalar loop sampling differs from CPU or DXC")
+                    words += len(actual)
                 for name in ("sample_zero", "sample_auto", "sample_conditional", "sample_grad", "sample_grad_half", "sample_array_grad", "sample_array", "sample_else", "sample_compare_zero", "sample_bias", "sample_bias_zero", "sample_heap", "sample_heap_texel", "sample_heap_mip", "sample_offset", "sample_half", "sample_nsa", "sample_heap_sampler",
                              "sample_texel", "sample_texel_mip", "sample_masked", "sample_masked_empty", "sample_masked_texel", "sample_masked_texel_empty", "sample_masked_compare", "sample_masked_compare_empty", "sample_texel_half", "sample_array_texel", "sample_array_texel_mip_half", "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler"):
+                    if name in ("sample_heap_sampler", "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler"):
+                        continue
                     bits = [r for r, _, _, _ in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
                     filtered = 0x3f800000 if name == "sample_heap" and clipped else 0x3fc00000
                     if name in ("sample_heap_texel", "sample_heap_mip"):
@@ -1553,6 +1917,12 @@ Out main(uint id : SV_VertexID) {
                     if (not clipped or 3 <= x < 11 and 3 <= y < 11) and (x + .5) / 12 + (y + .5) / 32 < 1
                     else struct.pack("<4I", 17, 29, 43, 71)
                     for y in range(16) for x in range(16))
+                for name in vertex_texel_programs():
+                    pixels = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    if pixels != vertex_texel_expected(name, clipped) or pixels != reference:
+                        raise ValueError(f"{name}{suffix} vertex texture position differs from CPU or DXC")
+                    words += len(pixels) // 4
                 for name in ("arms_vertex", "select_vertex", "mask_logic_vertex", "xor_vertex", "complement_vertex", "unskipped_vertex", "offset_vertex", "arm_scalar_vertex"):
                     if (trial / (name + suffix)).read_bytes() != expected:
                         raise ValueError(f"{name}{suffix} divergent vertex position mismatch")
@@ -1661,11 +2031,15 @@ Out main(uint id : SV_VertexID) {
                 words += 4 * len(pixels)
                 expected = [((23 if x & 4 else 11,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11
                              else (17, 29, 43, 71)) for y in range(16) for x in range(16)]
-                for name in ("guarded_first_lane", "guarded_scalar", "guarded_branch", "guarded_branch_skip"):
+                for name in ("guarded_first_lane", "guarded_scalar", "guarded_branch", "guarded_branch_skip", "guarded_cmpk", "guarded_cmpk_skip"):
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
-                    comparison = [(11,) * 4 if pixel != (17, 29, 43, 71) else pixel for pixel in expected] if name == "guarded_branch_skip" else expected
+                    comparison = [(11,) * 4 if pixel != (17, 29, 43, 71) else pixel for pixel in expected] if name in ("guarded_branch_skip", "guarded_cmpk_skip") else expected
                     if pixels != comparison:
                         raise ValueError(f"{name}{suffix} read or empty-arm mismatch")
+                    if name.startswith("guarded_cmpk"):
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != reference:
+                            raise ValueError(f"{name}{suffix} immediate comparison differs from DXC")
                     words += 4 * len(pixels)
                 pixels = list(struct.iter_unpack("<4I", (trial / ("signed_minmax" + suffix)).read_bytes()))
                 expected_signed = [tuple(v & 0xffffffff for v in (min(x - 8, -2), max(x - 8, -2), x - 8, x - 8))
@@ -1674,6 +2048,35 @@ Out main(uint id : SV_VertexID) {
                 if pixels != expected_signed:
                     raise ValueError(f"signed_minmax{suffix} signed comparison mismatch")
                 words += 4 * len(pixels)
+                for name, taken, _, empty in GUARDED_VCCS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(23 if taken and x & 4 and not empty else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} guarded VCC differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name, condition, invert, _, empty in MASK_SELECTIONS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [((23 if x & 4 and not empty and bool(condition or y & 1) != invert else 11,) * 4)
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} scalar-selected mask differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"unskipped_mask_{int(narrow)}_{int(empty)}"
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        expected = [((23 if y & 1 else 17,) * 4 if x & 4 and not empty else (11,) * 4)
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} unskipped nested mask differs from CPU or DXC")
+                        words += 4 * len(pixels)
                 for name, _, complement, empty in NESTED_GUARDS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
                     expected_nested = [
@@ -1683,6 +2086,24 @@ Out main(uint id : SV_VertexID) {
                     ]
                     if pixels != expected_nested:
                         raise ValueError(f"{name}{suffix} nested mask or restore mismatch")
+                    words += 4 * len(pixels)
+                for name, rounds, _, _, _ in COUNTED_LOOPS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(rounds * x, rounds) * 2 if not clipped or 3 <= x < 11 and 3 <= y < 11
+                                else (17, 29, 43, 71) for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} scalar loop differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name, kind, _, _ in COUNTED_RESOURCE_LOOPS:
+                    if kind != "cbv":
+                        continue
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(6, 9, 6, 9) if not clipped or 3 <= x < 11 and 3 <= y < 11
+                                else (17, 29, 43, 71) for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} scalar loop load differs from CPU or DXC")
                     words += 4 * len(pixels)
                 pixels = list(struct.iter_unpack("<4I", (trial / ("uniform_loop" + suffix)).read_bytes()))
                 rounds = 2 if clipped else 3
@@ -2021,7 +2442,9 @@ def main(argv=None):
     args.work.mkdir(parents=True, exist_ok=False)
     # Each layout runs in a fresh GPU process. Mixing geometry or sampling
     # with the depth draw exposed a driver fault during adapter comparisons.
-    results = [draw(args, layout) for layout in ("ordinary", "packed", "sampling", "geometry", "depth")]
+    # Heap/static sampler transitions also failed with DXC reference shaders.
+    # Isolate their guest state on every adapter while retaining both checks.
+    results = [draw(args, layout) for layout in ("ordinary", "packed", "sampling", "sampler_heap", "geometry", "depth")]
     words = sum(r[0] for r in results)
     max_error = max(r[1] for r in results)
     report = dict(passed=True, adapter=args.adapter, words=words, max_interpolation_error=max_error, depth_stencil_pixels=sum(r[2] for r in results), shader_stencil_ref=results[-1][3])

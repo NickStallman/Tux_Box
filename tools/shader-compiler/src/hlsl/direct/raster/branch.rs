@@ -74,6 +74,16 @@ pub(super) struct Scope {
 
 impl Scope {
     pub fn begin(l: &mut Lowering, block: usize, state: &State, target: usize) -> Result<(Self, usize), String> {
+        Self::begin_guarded(l, block, state, target, false)
+    }
+
+    pub fn begin_guarded(
+        l: &mut Lowering,
+        block: usize,
+        state: &State,
+        target: usize,
+        guarded: bool,
+    ) -> Result<(Self, usize), String> {
         let start = l.current;
         let branch = &l.em.insns[start];
         if target <= start {
@@ -93,7 +103,7 @@ impl Scope {
                 _ => state
                     .quad
                     .as_ref()
-                    .and_then(|q| q.uniform_vcc(l, block, &state.defined))
+                    .and_then(|q| q.guarded_vcc(l, block, &state.defined, guarded))
                     .ok_or_else(|| format!("direct: VCC branch needs a uniform mask at {:#x}", branch.offset))?,
             }
         } else if state.defined.contains_key(&Reg::Scc) {

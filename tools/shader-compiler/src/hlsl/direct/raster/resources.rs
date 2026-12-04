@@ -264,17 +264,29 @@ pub(super) fn lower(
                 ins.mnemonic, ins.offset
             ));
         };
+        // Vertex root constants and heap loads use the verified compute
+        // descriptor ABI. Its eight-word texture descriptor also supports 1D.
+        let vertex_heap_1d = l.em.ex.stage == crate::Stage::Vertex
+            && l.em.compute_heap
+            && !l.em.pixel_heap
+            && ins.raw[1] & (1 << 30) == 0
+            && matches!(view, Res::HeapTexture(_, 0));
         let dim = if let Res::Tex(_, d @ (1 | 5)) | Res::Uav(_, d @ 1) | Res::HeapTexture(_, d @ 1) = *view {
             d
         } else if mesh && let Res::Tex(_, d @ (0 | 2)) | Res::HeapTexture(_, d @ (0 | 2 | 5)) = *view {
             d
+        } else if vertex_heap_1d {
+            0
         } else {
             return Err(format!(
                 "direct: unsupported raster texture binding for {} at {:#x}",
                 ins.mnemonic, ins.offset
             ));
         };
-        if matches!(view, Res::HeapTexture(..)) && !matches!(l.em.ex.stage, crate::Stage::Pixel | crate::Stage::Mesh) {
+        if matches!(view, Res::HeapTexture(..))
+            && !matches!(l.em.ex.stage, crate::Stage::Pixel | crate::Stage::Mesh)
+            && !vertex_heap_1d
+        {
             return Err("direct: raster heap texel loads require the pixel descriptor ABI".into());
         }
         if matches!(view, Res::Uav(..)) && (ins.mnemonic != "image_load" || l.em.ex.stage != crate::Stage::Pixel) {

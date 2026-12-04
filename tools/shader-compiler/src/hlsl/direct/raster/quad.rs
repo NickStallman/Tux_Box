@@ -6,6 +6,7 @@ mod guarded_kill;
 pub(super) mod loops;
 pub(super) use guarded_kill::GuardedKill;
 mod region;
+mod uniform_condition;
 mod uniform_kill;
 mod vcc_join;
 
@@ -126,6 +127,8 @@ pub(super) struct QuadExec {
     vcc_branches: bool,
     // Register version, lanes receiving the write, and the unmasked scalar.
     broadcasts: BTreeMap<u8, (Value, Mask, Value)>,
+    // Mask SSA value -> (EXEC used by its comparison, unmasked predicate).
+    relative_conditions: HashMap<Value, (Value, Value)>,
     saved: BTreeMap<u8, (u8, Mask)>,
     // Definitions valid in every lane before predicated writes began.
     all_lanes: BTreeMap<Reg, Defined>,
@@ -158,6 +161,7 @@ impl QuadExec {
                 matches!(i.mnemonic.as_str(), "s_wqm_b32" | "s_wqm_b64" | "image_store")
                     || i.src.contains(&Opnd::ExecLo)
                     || i.mnemonic.starts_with("s_cbranch_vcc")
+                    || i.aux.imm < 0 && matches!(i.mnemonic.as_str(), "s_cbranch_scc0" | "s_cbranch_scc1")
                     || matches!(i.mnemonic.as_str(), "ds_swizzle_b32" | "v_readfirstlane_b32")
                     || i.mnemonic.starts_with("s_and_saveexec_")
                     || i.mnemonic.starts_with("v_cmpx_")
@@ -182,6 +186,7 @@ impl QuadExec {
             survivor_restore: None,
             vcc_branches: l.em.insns.iter().any(|i| i.mnemonic.starts_with("s_cbranch_vcc")),
             broadcasts: BTreeMap::new(),
+            relative_conditions: HashMap::new(),
             saved: BTreeMap::new(),
             all_lanes: initialized.clone(),
         })
@@ -203,6 +208,7 @@ impl QuadExec {
         [taken, other, join]: [usize; 3],
         wave_uniform: bool,
     ) -> Result<(), String> {
+        self.relative_conditions.retain(|bit, fact| skipped.relative_conditions.get(bit) == Some(fact));
         // A branch taken by the whole guest wave picks one uniform value
         // for everyone. A per-quad resource guard cannot establish that.
         let mut broadcasts = BTreeMap::new();
@@ -304,7 +310,7 @@ impl QuadExec {
                 // VCC then holds the predicate intersected with this arm.
                 if skip.is_none()
                     && matches!(op.enc, Enc::Vopc | Enc::Vop3)
-                    && op.dst == [Opnd::VccLo]
+                    && matches!(op.dst.as_slice(), [Opnd::VccLo | Opnd::Sgpr(0..=104)])
                     && op.mnemonic.starts_with("v_cmp_")
                     && op.mnemonic.ends_with("32")
                     && op.aux.sdwa.is_none()
@@ -657,15 +663,6 @@ impl QuadExec {
         Ok(Some(reg))
     }
 
-    pub(super) fn uniform_vcc(
-        &self,
-        l: &mut Lowering,
-        block: usize,
-        defined: &BTreeMap<Reg, Defined>,
-    ) -> Option<Value> {
-        self.operand(l, block, &Opnd::VccLo, if self.narrow { 1 } else { 2 }, defined)?.uniform
-    }
-
     /// A quad inside an EXECZ guard has at least one selected lane. Reading
     /// its broadcast value is valid there even when other quads skipped it.
     pub(super) fn first_lane(
@@ -743,8 +740,14 @@ impl QuadExec {
                 l.check_raster_operand(source, initialized)?;
             }
             let uniform_inputs = src[..2].iter().all(|op| self.uniform_source(l, block, op));
+            let relative = (uniform_inputs && self.exec.uniform.is_none() && self.vcc_branches)
+                .then(|| self.unmasked_comparison(l, block, ins))
+                .transpose()?;
             l.instruction(l.current, block)?;
             let bit = l.body.read(l.reg(dst)?, block);
+            if let Some(predicate) = relative {
+                self.relative_conditions.insert(bit, (self.exec.bit, predicate));
+            }
             let uniform = if !uniform_inputs || self.exec.uniform.is_none() || !self.vcc_branches {
                 None
             } else if self.exec.lanes == Lanes::All {
@@ -897,6 +900,7 @@ impl QuadExec {
         if narrow_op && !self.narrow {
             return Err("direct: partial wave mask in a wide pixel shader".into());
         }
+        self.intersect_condition(l, block, ins, mask.bit, initialized);
         if *dst == Opnd::VccLo {
             self.vcc = Some(mask);
             l.body.write(Reg::VccLo, block, mask.bit);

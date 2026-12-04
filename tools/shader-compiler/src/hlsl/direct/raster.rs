@@ -15,6 +15,7 @@ mod quad;
 mod resource_region;
 mod resources;
 mod vertex;
+mod vertex_region;
 mod wave_select;
 
 use super::*;
@@ -466,6 +467,12 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             state.defined.insert(Reg::Scc, Defined::Word);
             continue;
         }
+        if ins.enc == Enc::Sopk && ins.mnemonic.starts_with("s_cmpk_") && ins.mnemonic.ends_with("32") {
+            l.check_raster_operand(&ins.dst[0], &state.defined)?;
+            l.instruction(i, block)?;
+            state.defined.insert(Reg::Scc, Defined::Word);
+            continue;
+        }
         if matches!(ins.mnemonic.as_str(), "s_cselect_b32" | "s_cselect_b64") && !state.defined.contains_key(&Reg::Scc)
         {
             return Err("direct: scalar select needs a defined uniform SCC".into());
@@ -513,7 +520,11 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 continue;
             }
             let target = branch::target(&em.insns, ins)?;
-            let (scope, inside) = branch::Scope::begin(&mut l, block, &state, target)?;
+            let guarded = state
+                .quad
+                .as_ref()
+                .is_some_and(|q| predicated.iter().any(|frame| frame.guarded_exec == Some(q.coverage())));
+            let (scope, inside) = branch::Scope::begin_guarded(&mut l, block, &state, target, guarded)?;
             forward.add(scope);
             block = inside;
             continue;
@@ -547,6 +558,21 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 vertex::vector_arms(&mut l, block, &mut state.defined, forward.next())?
         {
             input_use |= l.body.input_mask(condition, &loads);
+            block = join;
+            instructions.nth(end - i - 1);
+            continue;
+        }
+        if ex.stage == Stage::Vertex
+            && !merged
+            && vertex_guard.is_none()
+            && let Some((end, join, conditions)) =
+                vertex_region::lower(&mut l, block, &mut state.defined, forward.next())?
+        {
+            for condition in conditions {
+                input_use |= l.body.input_mask(condition, &loads);
+            }
+            state.bary_overwritten |=
+                em.insns[i..end].iter().any(|op| matches!(op.dst.as_slice(), [Opnd::Vgpr(0 | 1)]));
             block = join;
             instructions.nth(end - i - 1);
             continue;

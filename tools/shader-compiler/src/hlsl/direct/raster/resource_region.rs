@@ -13,11 +13,12 @@ pub(super) struct Skip {
 pub(super) struct Frame {
     pub region: quad::Predicated,
     pub guard: Option<branch::Scope>,
+    pub guarded_exec: Option<Value>,
 }
 
 impl Frame {
     pub fn new(region: quad::Predicated) -> Self {
-        Self { region, guard: None }
+        Self { region, guard: None, guarded_exec: None }
     }
 }
 
@@ -51,7 +52,7 @@ fn advance_one(
     state: &mut branch::State,
     pending: &mut Vec<Frame>,
 ) -> Result<Option<(usize, Option<Value>)>, String> {
-    let Some(Frame { region, guard }) = pending.last_mut() else { return Ok(None) };
+    let Some(Frame { region, guard, guarded_exec }) = pending.last_mut() else { return Ok(None) };
     if let Some(skip) = region.skip
         && skip.at == l.current
     {
@@ -59,6 +60,7 @@ fn advance_one(
             return Ok(Some((block, None)));
         }
         let condition = state.quad.as_ref().expect("pixel EXEC").quad_active(l, block);
+        *guarded_exec = Some(state.quad.as_ref().expect("pixel EXEC").coverage());
         let (scope, inside) = branch::Scope::guard(l, block, state, skip.end, condition);
         *guard = Some(scope);
         return Ok(Some((inside, Some(condition))));
@@ -68,6 +70,7 @@ fn advance_one(
         return Ok(None);
     }
     if let Some(scope) = guard.take() {
+        *guarded_exec = None;
         // Every selected lane executed the arm. Keep those lanes' vector
         // definitions until complement or restore intersects the two masks.
         let vectors: Vec<_> =
@@ -153,7 +156,10 @@ fn classify_body(l: &Lowering, start: usize, end: usize, kill: bool) -> Option<b
             needs_guard = true;
             continue;
         }
-        if !kill && ins.enc == Enc::Sopc && ins.mnemonic.starts_with("s_cmp_") {
+        if !kill
+            && (ins.enc == Enc::Sopc && ins.mnemonic.starts_with("s_cmp_")
+                || ins.enc == Enc::Sopk && ins.mnemonic.starts_with("s_cmpk_") && ins.mnemonic.ends_with("32"))
+        {
             needs_guard = true;
             continue;
         }
@@ -200,10 +206,25 @@ fn classify_body(l: &Lowering, start: usize, end: usize, kill: bool) -> Option<b
         {
             continue;
         }
-        if matches!(ins.mnemonic.as_str(), "s_and_b32" | "s_and_b64")
-            && matches!(ins.dst.as_slice(), [Opnd::Sgpr(0..=104)])
-            && ins.src.iter().all(|s| matches!(s, Opnd::Sgpr(0..=104) | Opnd::VccLo))
+        if matches!(
+            ins.mnemonic.as_str(),
+            "s_and_b32"
+                | "s_and_b64"
+                | "s_or_b32"
+                | "s_or_b64"
+                | "s_xor_b32"
+                | "s_xor_b64"
+                | "s_andn2_b32"
+                | "s_andn2_b64"
+                | "s_cselect_b32"
+                | "s_cselect_b64"
+        ) && matches!(ins.dst.as_slice(), [Opnd::Sgpr(0..=104) | Opnd::VccLo])
+            && ins
+                .src
+                .iter()
+                .all(|s| matches!(s, Opnd::Sgpr(0..=104) | Opnd::VccLo | Opnd::ExecLo | Opnd::ConstInt(0 | -1)))
         {
+            needs_guard |= !kill;
             continue;
         }
         if kill
@@ -233,9 +254,14 @@ fn classify_body(l: &Lowering, start: usize, end: usize, kill: bool) -> Option<b
             (Enc::Mimg, "image_load" | "image_load_mip", Some([Res::Tex(_, 1 | 5)])) => {}
             (
                 Enc::Mimg,
-                "image_sample" | "image_sample_lz" | "image_sample_b" | "image_sample_d",
-                Some([Res::Tex(_, 1 | 5) | Res::HeapTexture(_, 1 | 5), Res::Samp(slot)]),
-            ) if !l.em.heap_sampler_slots.contains(slot) => {}
+                "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_b" | "image_sample_d",
+                Some(
+                    [
+                        Res::Tex(_, 1 | 5) | Res::HeapTexture(_, 1 | 5),
+                        Res::Samp(_) | Res::HeapSampler(_) | Res::HeapSamplerDyn(_),
+                    ],
+                ),
+            ) => {}
             (Enc::Mimg, "image_sample_lz", Some([Res::Tex(_, 3), Res::Samp(slot)]))
                 if !l.em.heap_sampler_slots.contains(slot) => {}
             (Enc::Mimg, "image_gather4_lz", Some([Res::Tex(_, 1), Res::Samp(slot)]))
@@ -256,7 +282,10 @@ fn nested_end(l: &Lowering, start: usize, limit: usize, saved: &std::collections
     let mov = if narrow { "s_mov_b32" } else { "s_mov_b64" };
     let andn = if narrow { "s_andn2_b32" } else { "s_andn2_b64" };
     let skip = code.get(start + 1)?;
-    if skip.mnemonic != "s_cbranch_execz" || skip.aux.imm <= 0 {
+    if skip.mnemonic != "s_cbranch_execz" {
+        return unskipped_end(l, start, limit, saved);
+    }
+    if skip.aux.imm <= 0 {
         return None;
     }
     let end = branch::target(code, skip).ok()?;
@@ -287,4 +316,54 @@ fn nested_end(l: &Lowering, start: usize, limit: usize, saved: &std::collections
     classify_body(l, end + 2, restore, false)?;
     let last = &code[restore];
     (last.mnemonic == mov && last.dst == [Opnd::ExecLo] && last.src == [Opnd::Sgpr(*reg)]).then_some(restore + 1)
+}
+
+/// An inner numeric arm may omit EXECZ. Its scalar predicates still execute
+/// under empty EXEC, and its own saved mask bounds both complementary arms.
+fn unskipped_end(l: &Lowering, start: usize, limit: usize, saved: &BTreeSet<u8>) -> Option<usize> {
+    let code = &l.em.insns;
+    let narrow = crate::meta::pixel_wave32(&l.em.ex.fssm);
+    let mov = if narrow { "s_mov_b32" } else { "s_mov_b64" };
+    let andn = if narrow { "s_andn2_b32" } else { "s_andn2_b64" };
+    let save = if narrow { "s_and_saveexec_b32" } else { "s_and_saveexec_b64" };
+    let arm_end = |begin: usize| {
+        (begin..limit).find(|&at| {
+            let ins = &code[at];
+            !(matches!(ins.mnemonic.as_str(), "s_nop" | "s_waitcnt" | "v_nop")
+                || ins.mnemonic == "s_mov_b32"
+                    && matches!(ins.dst.as_slice(), [Opnd::Sgpr(0..=105)])
+                    && matches!(ins.src.as_slice(), [Opnd::Literal(_) | Opnd::ConstInt(_) | Opnd::ConstF32(_)])
+                || matches!(ins.enc, Enc::Vopc | Enc::Vop3)
+                    && ins.mnemonic.starts_with("v_cmp_")
+                    && ins.mnemonic.ends_with("32")
+                    && ins.aux.sdwa.is_none()
+                    && matches!(ins.dst.as_slice(), [Opnd::VccLo | Opnd::Sgpr(0..=104)])
+                || matches!(ins.dst.as_slice(), [Opnd::Vgpr(_)])
+                    && (matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) || ins.mnemonic == "ds_swizzle_b32")
+                    && !ins.mnemonic.starts_with("v_interp")
+                    && !l.em.epilog_pack.contains_key(&at))
+        })
+    };
+    let first = arm_end(start + 1)?;
+    let switch = &code[first];
+    let [Opnd::Sgpr(reg), ..] = switch.src.as_slice() else { return None };
+    let own_save = code[start].mnemonic == save && code[start].dst == [Opnd::Sgpr(*reg)];
+    if !(own_save || saved.contains(reg)) || switch.dst != [Opnd::ExecLo] {
+        return None;
+    }
+    let restore = if switch.mnemonic == mov && switch.src == [Opnd::Sgpr(*reg)] {
+        first
+    } else if switch.mnemonic == andn && switch.src == [Opnd::Sgpr(*reg), Opnd::ExecLo] {
+        arm_end(first + 1)?
+    } else {
+        return None;
+    };
+    let last = &code[restore];
+    (last.mnemonic == mov
+        && last.dst == [Opnd::ExecLo]
+        && last.src == [Opnd::Sgpr(*reg)]
+        && !code[start + 1..restore]
+            .iter()
+            .any(|ins| (0..if narrow { 1 } else { 2 }).any(|k| crate::rdna2::clobbers_scalar(ins, reg + k))))
+    .then_some(restore + 1)
 }
