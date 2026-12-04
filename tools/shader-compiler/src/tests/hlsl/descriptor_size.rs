@@ -429,3 +429,14 @@ fn a_wave32_compare_does_not_clobber_adjacent_size_register() {
     let err = translate(&with_vcc_hi_scratch).err().expect("vcc_hi scratch forbids one-word vector mask optimization");
     assert!(err.contains("used outside its size computation"), "{err}");
 }
+
+#[test]
+fn two_non_1d_heap_views_share_width_and_height() {
+    assert_eq!(super::heap_texture_size_dim([1, 5].into_iter()).unwrap(), 1);
+    assert_eq!(super::heap_texture_size_dim([5, 2].into_iter()).unwrap(), 5);
+}
+
+#[test]
+fn mixed_1d_and_2d_heap_size_prefers_2d() {
+    assert_eq!(super::heap_texture_size_dim([0, 1].into_iter()).unwrap(), 1);
+}

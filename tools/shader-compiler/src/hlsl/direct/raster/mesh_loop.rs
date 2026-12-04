@@ -29,13 +29,7 @@ pub(super) fn allowed(code: &[Insn], head: usize, latch: usize, latches: &BTreeM
     if code[head..=latch].iter().any(|ins| {
         matches!(
             ins.mnemonic.as_str(),
-            "s_endpgm"
-                | "s_setpc_b64"
-                | "s_swappc_b64"
-                | "s_call_b64"
-                | "s_barrier"
-                | "ds_swizzle_b32"
-                | "s_cbranch_execnz"
+            "s_endpgm" | "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_barrier" | "s_cbranch_execnz"
         ) || ins.enc == Enc::Exp
     }) {
         return false;
@@ -48,7 +42,9 @@ pub(super) fn allowed(code: &[Insn], head: usize, latch: usize, latches: &BTreeM
             return false;
         }
         match branch::target(code, ins) {
-            Ok(t) => t < head || t > latch,
+            // A forward jump past the latch is a break. Only a jump before the
+            // header leaves this loop's region.
+            Ok(t) => t < head,
             Err(_) => true,
         }
     })
@@ -113,7 +109,11 @@ pub(super) fn header(l: &mut Lowering, before: usize, defined: &mut BTreeMap<Reg
             l.body.write(reg, header, value);
         }
     }
-    defined.remove(&Reg::Scc);
+    // An SCC branch that *is* the header still consumes the SCC from before
+    // the loop (a popcount or compare that just set it).
+    if !matches!(body.first().map(|ins| ins.mnemonic.as_str()), Some("s_cbranch_scc0" | "s_cbranch_scc1")) {
+        defined.remove(&Reg::Scc);
+    }
     header
 }
 

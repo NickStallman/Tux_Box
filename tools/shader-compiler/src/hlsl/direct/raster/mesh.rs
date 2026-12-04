@@ -85,7 +85,7 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
         em.resolve_structured_strides();
         em.prepare_field_reads();
     }
-    em.reflected_lds_words = Some(10);
+    em.reflected_lds_words = Some(if em.insns.iter().any(|op| op.mnemonic == "ds_swizzle_b32") { 138 } else { 10 });
     let sites = BTreeSet::new();
     let mut l = Lowering::new(&em, false, false, false, &sites)?;
     let (void, word) = (l.dx.t.void, l.dx.t.i32);
@@ -272,7 +272,13 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
         if l.raster_scratch(block, ins, &mut state.defined)? {
             continue;
         }
-        if l.mesh_wave_mask(block, ins, &mut state.defined)? {
+        if l.mesh_wave_mask(&mut block, ins, &mut state.defined)? {
+            continue;
+        }
+        if ins.mnemonic == "ds_swizzle_b32" {
+            l.check_raster_operand(&ins.src[0], &state.defined)?;
+            block = l.mesh_swizzle(ins, block, lane)?;
+            state.defined.insert(l.reg(&ins.dst[0])?, Defined::Word);
             continue;
         }
         if let Some(count) = mesh_mask::vertex_count_cmpx(ins, &exports.lane_index, &state.defined) {
@@ -319,7 +325,7 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
             continue;
         }
         if ins.mnemonic.starts_with("v_cmp_")
-            && ins.mnemonic.ends_with("32")
+            && (ins.mnemonic.ends_with("32") || ins.mnemonic.ends_with("_f16") && !ins.mnemonic.contains("_class_"))
             && matches!(ins.enc, Enc::Vopc | Enc::Vop3)
         {
             let dest = ins.dst.first().copied();
@@ -365,6 +371,43 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 }
                 continue;
             }
+            ("s_mov_b64", [Opnd::VccLo], [Opnd::Sgpr(src @ 0..=104)]) if src.is_multiple_of(2) => {
+                let Some(uniform) = super::wave_select::selected_pair(defined, *src) else {
+                    return Err(format!("direct: raster instruction s_mov_b64 at {:#x}", ins.offset));
+                };
+                let bit = l.body.read(Reg::S(*src), block);
+                l.body.write(Reg::VccLo, block, bit);
+                defined.insert(Reg::VccLo, Defined::VertexPredicate { word: 0, uniform });
+                defined.remove(&Reg::VccHi);
+                continue;
+            }
+            ("s_mov_b64", [Opnd::Sgpr(dst @ 0..=104)], [Opnd::Sgpr(src @ 0..=104)])
+                if dst.is_multiple_of(2) && src.is_multiple_of(2) =>
+            {
+                let tags = match (defined.get(&Reg::S(*src)).copied(), defined.get(&Reg::S(src + 1)).copied()) {
+                    (Some(Defined::VertexExec(0)), Some(Defined::VertexExec(1))) => {
+                        Some([Defined::VertexExec(0), Defined::VertexExec(1)])
+                    }
+                    (
+                        Some(Defined::VertexPredicate { word: 0, uniform }),
+                        Some(Defined::VertexPredicate { word: 1, uniform: high }),
+                    ) if uniform == high => Some([
+                        Defined::VertexPredicate { word: 0, uniform },
+                        Defined::VertexPredicate { word: 1, uniform },
+                    ]),
+                    (Some(Defined::Word), Some(Defined::Word)) => Some([Defined::Word, Defined::Word]),
+                    _ => None,
+                };
+                let Some(tags) = tags else {
+                    return Err(format!("direct: raster instruction s_mov_b64 at {:#x}", ins.offset));
+                };
+                for k in 0..2u8 {
+                    let value = l.body.read(Reg::S(*src + k), block);
+                    l.body.write(Reg::S(*dst + k), block, value);
+                    defined.insert(Reg::S(*dst + k), tags[usize::from(k)]);
+                }
+                continue;
+            }
             ("s_mov_b64", [Opnd::ExecLo], [Opnd::Sgpr(src @ 0..=104)]) if src.is_multiple_of(2) => {
                 if ![*src, src + 1].into_iter().enumerate().all(|(k, r)| {
                     defined.get(&Reg::S(r)) == Some(&Defined::VertexExec(u8::try_from(k).expect("two mask words")))
@@ -379,26 +422,58 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 }
                 continue;
             }
-            ("s_and_saveexec_b64", [Opnd::Sgpr(dst @ 0..=104)], [src]) if dst.is_multiple_of(2) => {
-                let mask_reg = if *src == Opnd::VccLo
+            (
+                op @ ("s_and_saveexec_b64" | "s_or_saveexec_b64" | "s_xor_saveexec_b64" | "s_andn2_saveexec_b64"),
+                [Opnd::Sgpr(dst @ 0..=104)],
+                [src],
+            ) if dst.is_multiple_of(2) => {
+                let mask = if *src == Opnd::VccLo
                     && matches!(defined.get(&Reg::VccLo), Some(Defined::VertexPredicate { word: 0, .. }))
                 {
-                    Reg::VccLo
+                    l.body.read(Reg::VccLo, block)
                 } else if let Opnd::Sgpr(n) = *src
                     && wave_select::selected_pair(defined, n).is_some()
                 {
-                    Reg::S(n)
+                    l.body.read(Reg::S(n), block)
+                } else if *src == Opnd::ConstInt(-1) {
+                    one
                 } else {
                     return Err(format!("direct: mesh SAVEEXEC needs a wave mask at {:#x}", ins.offset));
                 };
-                let mask = l.body.read(mask_reg, block);
                 let exec = l.body.read(Reg::ExecLo, block);
                 for k in 0..2u8 {
                     let r = *dst + k;
                     l.body.write(Reg::S(r), block, exec);
                     defined.insert(Reg::S(r), Defined::VertexExec(k));
                 }
-                let bit = l.bin(block, BinOp::And, exec, mask);
+                let bit = if op.starts_with("s_or_") {
+                    l.bin(block, BinOp::Or, exec, mask)
+                } else if op.starts_with("s_xor_") {
+                    l.bin(block, BinOp::Xor, exec, mask)
+                } else if op.contains("andn2") {
+                    let not_mask = l.bin(block, BinOp::Xor, mask, one);
+                    l.bin(block, BinOp::And, exec, not_mask)
+                } else {
+                    l.bin(block, BinOp::And, exec, mask)
+                };
+                l.body.write(Reg::ExecLo, block, bit);
+                if l.known(bit) == Some(1) {
+                    *mesh_count_slot = None;
+                    *mesh_in_region = false;
+                }
+                continue;
+            }
+            ("s_and_b64", [Opnd::ExecLo], [Opnd::Sgpr(a @ 0..=104), Opnd::Sgpr(b @ 0..=104)])
+                if a.is_multiple_of(2) && b.is_multiple_of(2) =>
+            {
+                if super::wave_select::selected_pair(defined, *a).is_none()
+                    || super::wave_select::selected_pair(defined, *b).is_none()
+                {
+                    return Err(format!("direct: mesh EXEC and needs two wave masks at {:#x}", ins.offset));
+                }
+                let left = l.body.read(Reg::S(*a), block);
+                let right = l.body.read(Reg::S(*b), block);
+                let bit = l.bin(block, BinOp::And, left, right);
                 l.body.write(Reg::ExecLo, block, bit);
                 continue;
             }
@@ -593,6 +668,11 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
         };
         let uniform = l.mesh_uniform_write(block, ins, defined);
         defined.insert(reg, if uniform { Defined::WaveUniform } else { Defined::Word });
+        if branch::invalidates_condition(ins)
+            && !matches!(ins.mnemonic.as_str(), "s_not_b32" | "s_min_u32" | "s_min_i32")
+        {
+            defined.insert(Reg::Scc, Defined::Word);
+        }
     }
     // Converge all paths before the workgroup-wide output allocation and barrier.
     if forward.next() == Some(em.insns.len()) {

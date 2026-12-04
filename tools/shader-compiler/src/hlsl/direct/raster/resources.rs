@@ -161,8 +161,11 @@ pub(super) fn lower(
             let fields = match l.em.field_reads.get(&i) {
                 Some(Ok(reads)) => Some(*reads),
                 None => None,
-                Some(Err(_)) => {
-                    return Err(format!("direct: unsupported numeric raster descriptor field at {:#x}", ins.offset));
+                Some(Err(reason)) => {
+                    return Err(format!(
+                        "direct: unsupported numeric raster descriptor field at {:#x}: {reason}",
+                        ins.offset
+                    ));
                 }
             };
             let count = matches!(

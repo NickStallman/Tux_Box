@@ -502,4 +502,106 @@ impl Lowering<'_, '_> {
         let loaded = self.body.push(done, Instruction::AtomicRmw(1, or_at, zero), Some(self.dx.t.i32));
         Ok((done, loaded))
     }
+
+    /// `ds_swizzle_b32` in a 128-thread mesh group: bitmask or quad mode inside
+    /// each 64-lane guest wave. Empty waves skip, so a workgroup barrier would
+    /// hang; 64 arrivals publish through LDS and spin, as a VCC vote does.
+    pub(super) fn mesh_swizzle(&mut self, ins: &Insn, mut block: usize, lane: Value) -> Result<usize, String> {
+        let mode = crate::rdna2::low_word(ins.aux.imm);
+        let quad = mode & 0x8000 != 0;
+        if ins.raw[0] & 0x3_0000 != 0 || (quad && mode & 0xff00 != 0x8000) {
+            return Err("direct: mesh DS swizzle encoding not ported".into());
+        }
+        self.mesh_vote_gen = self.mesh_vote_gen.checked_add(1).ok_or("direct: mesh swizzle overflow")?;
+        let published = self.dx.i32(self.mesh_vote_gen);
+        let six = self.dx.i32(6);
+        let wave = self.bin(block, BinOp::LShr, lane, six);
+        let mask = self.dx.i32(63);
+        let in_wave = self.bin(block, BinOp::And, lane, mask);
+        let zero = self.dx.i32(0);
+        let one = self.dx.i32(1);
+        let is_first = self.compare(block, Predicate::Eq, in_wave, zero);
+        let partner = if quad {
+            let (three, two) = (self.dx.i32(3), self.dx.i32(2));
+            let start = self.dx.i32(!3);
+            let base = self.bin(block, BinOp::And, in_wave, start);
+            let within = self.bin(block, BinOp::And, in_wave, three);
+            let at = self.bin(block, BinOp::Mul, within, two);
+            let pattern = self.dx.i32(mode & 255);
+            let pick = self.bin(block, BinOp::LShr, pattern, at);
+            let pick = self.bin(block, BinOp::And, pick, three);
+            self.bin(block, BinOp::Or, base, pick)
+        } else {
+            let start = self.dx.i32(!31);
+            let base = self.bin(block, BinOp::And, in_wave, start);
+            let (and, or, xor) =
+                (self.dx.i32(mode & 31), self.dx.i32((mode >> 5) & 31), self.dx.i32((mode >> 10) & 31));
+            let kept = self.bin(block, BinOp::And, in_wave, and);
+            let set = self.bin(block, BinOp::Or, kept, or);
+            let moved = self.bin(block, BinOp::Xor, set, xor);
+            self.bin(block, BinOp::Or, base, moved)
+        };
+        let ten = self.dx.i32(10);
+        let sixty_four = self.dx.i32(64);
+        let wave_base = self.bin(block, BinOp::Mul, wave, sixty_four);
+        let wave_base = self.bin(block, BinOp::Add, ten, wave_base);
+        let value_index = self.bin(block, BinOp::Add, wave_base, in_wave);
+        let partner_index = self.bin(block, BinOp::Add, wave_base, partner);
+        let six_w = self.dx.i32(6);
+        let eight = self.dx.i32(8);
+        let cnt_index = self.bin(block, BinOp::Add, six_w, wave);
+        let flag_index = self.bin(block, BinOp::Add, eight, wave);
+        let source = self.read(block, &ins.src[0])?;
+        let active = self.active(block);
+        let offered = self.select(block, active, source, zero);
+        block = self.when(block, is_first, |l, b| {
+            let cnt_at = l.lds_word(b, cnt_index);
+            let flag = l.lds_word(b, flag_index);
+            l.body.push(b, Instruction::AtomicRmw(0, cnt_at, zero), Some(l.dx.t.i32));
+            l.body.push(b, Instruction::AtomicRmw(0, flag, published), Some(l.dx.t.i32));
+            Ok(b)
+        })?;
+        let ready_h = self.body.add_block();
+        let ready_s = self.body.add_block();
+        let go = self.body.add_block();
+        let to = |b: usize| u32::try_from(b).expect("few blocks");
+        self.body.push(block, Instruction::Branch(to(ready_h)), None);
+        self.body.add_edge(block, ready_h);
+        self.body.add_edge(ready_s, ready_h);
+        self.body.seal(ready_h);
+        let flag = self.lds_word(ready_h, flag_index);
+        let seen = self.body.push(ready_h, Instruction::AtomicRmw(1, flag, zero), Some(self.dx.t.i32));
+        let armed = self.compare(ready_h, Predicate::Eq, seen, published);
+        self.body.push(ready_h, Instruction::CondBranch(armed, to(go), to(ready_s)), None);
+        self.body.add_edge(ready_h, go);
+        self.body.add_edge(ready_h, ready_s);
+        self.body.seal(ready_s);
+        self.body.push(ready_s, Instruction::Branch(to(ready_h)), None);
+        self.body.seal(go);
+        let at = self.lds_word(go, value_index);
+        let cnt_at = self.lds_word(go, cnt_index);
+        self.body.push(go, Instruction::AtomicRmw(0, at, offered), Some(self.dx.t.i32));
+        self.body.push(go, Instruction::AtomicRmw(1, cnt_at, one), Some(self.dx.t.i32));
+        let header = self.body.add_block();
+        let spin = self.body.add_block();
+        let done = self.body.add_block();
+        self.body.push(go, Instruction::Branch(to(header)), None);
+        self.body.add_edge(go, header);
+        self.body.add_edge(spin, header);
+        self.body.seal(header);
+        let cnt_at = self.lds_word(header, cnt_index);
+        let seen = self.body.push(header, Instruction::AtomicRmw(1, cnt_at, zero), Some(self.dx.t.i32));
+        let ready = self.compare(header, Predicate::Uge, seen, sixty_four);
+        self.body.push(header, Instruction::CondBranch(ready, to(done), to(spin)), None);
+        self.body.add_edge(header, done);
+        self.body.add_edge(header, spin);
+        self.body.seal(spin);
+        self.body.push(spin, Instruction::Branch(to(header)), None);
+        self.body.seal(done);
+        let at = self.lds_word(done, partner_index);
+        let loaded = self.body.push(done, Instruction::AtomicRmw(1, at, zero), Some(self.dx.t.i32));
+        let d = *ins.dst.first().ok_or("direct: mesh swizzle without a destination")?;
+        self.write_vector(done, &d, loaded)?;
+        Ok(done)
+    }
 }

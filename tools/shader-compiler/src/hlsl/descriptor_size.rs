@@ -51,6 +51,30 @@ pub(super) const KEY: u16 = 3000;
 /// Size facts of a heap descriptor: high byte 0xFF, low byte the load's first SGPR.
 const HEAP_SIZE: u32 = 0xFF00_0000;
 
+/// Console size fields are width and height. Several heap views of one index
+/// share those two; a mixed 1D/2D heap uses the 2D view.
+fn heap_texture_size_dim(dims: impl Iterator<Item = u32>) -> Result<u32, String> {
+    let mut seen = [false; 6];
+    let mut any = false;
+    for d in dims {
+        if d > 5 {
+            return Err("texture size read from a heap descriptor no image uses".into());
+        }
+        seen[d as usize] = true;
+        any = true;
+    }
+    if !any {
+        return Err("texture size read from a heap descriptor no image uses".into());
+    }
+    // Width and height are shared across 2D, 3D and array views. Prefer 2D.
+    for d in [1u32, 5, 2, 3, 4, 0] {
+        if seen[d as usize] {
+            return Ok(d);
+        }
+    }
+    Err("texture size read from a heap descriptor no image uses".into())
+}
+
 fn constant(insns: &[Insn], at: usize, operand: Option<&Opnd>) -> Option<u32> {
     match operand {
         Some(Opnd::ConstInt(value)) => Some(crate::rdna2::low_word(*value)),
@@ -251,18 +275,11 @@ impl<'a> Emitter<'a> {
         if self.insns[idx].op != 3 {
             return Err("texture size read from a heap descriptor that is not eight words".into());
         }
-        let mut dim = None;
-        for view in self.res.values() {
-            let Some(Res::HeapTexture(src, d)) = view.first() else { continue };
-            if *src != u16::from(first) {
-                continue;
-            }
-            if dim.is_some_and(|old| old != *d) {
-                return Err("texture size read from a heap descriptor used with two dimensions".into());
-            }
-            dim = Some(*d);
-        }
-        let dim = dim.filter(|d| matches!(d, 0..=5)).ok_or("texture size read from a heap descriptor no image uses")?;
+        let dims = self.res.values().filter_map(|view| match view.first() {
+            Some(Res::HeapTexture(src, d)) if *src == u16::from(first) => Some(*d),
+            _ => None,
+        });
+        let dim = heap_texture_size_dim(dims)?;
         Ok([Some(FieldRead::HeapTextureSize { first, dim }), None])
     }
 

@@ -58,6 +58,77 @@ fn a_counted_scalar_loop_translates() {
 }
 
 #[test]
+fn a_counted_loop_with_an_early_exit_translates() {
+    // s_cbranch past the latch is a break, not a second loop.
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
+    words.splice(
+        insert..insert,
+        [
+            0xbe9e0380, // s_mov_b32 s30, 0
+            0x811e811e, // s_add_i32 s30, s30, 1
+            0xbf06801e, // s_cmp_eq_u32 s30, 0
+            0xbf850002, // s_cbranch_scc1 2
+            0xbf06141e, // s_cmp_eq_u32 s30, s20
+            0xbf84fffb, // s_cbranch_scc0 -5
+            0xbf800000, // s_nop
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_bitmask_swizzle_translates() {
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
+    // ds_swizzle_b32 v21, v21 offset:0x5c
+    words.splice(insert..insert, [0xd8d4005c, 0x15000015]);
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_bitmask_swizzle_inside_a_counted_loop_translates() {
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
+    words.splice(
+        insert..insert,
+        [
+            0xbe9e0380, // s_mov_b32 s30, 0
+            0x811e811e, // s_add_i32 s30, s30, 1
+            0xd8d4005c, // ds_swizzle_b32 v21, v21 offset:0x5c
+            0x15000015, 0xbf06141e, // s_cmp_eq_u32 s30, s20
+            0xbf84fffc, // s_cbranch_scc0 -4
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_half_compare_into_vcc_translates() {
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
+    // v_cmp_lt_f16 vcc, 0, v21
+    words.splice(insert..insert, [0x7d922a80]);
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_mask_pair_move_into_vcc_translates() {
+    let mut words = HALF_67.to_vec();
+    export_v21(&mut words);
+    words.splice(
+        GUARD + 2..GUARD + 5,
+        [
+            0xbf880003, // s_cbranch_execz past the move
+            0xbea8047e, // s_mov_b64 s[40:41], exec
+            0xbeea0428, // s_mov_b64 vcc, s[40:41]
+            0xbf800000, // s_nop
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
 fn bit_reverse_translates() {
     let mut words = plain_67();
     let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
@@ -586,5 +657,102 @@ fn a_scalar_popcount_translates() {
     let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
     // s_bcnt1_i32_b32 s30, s20
     words.splice(insert..insert, [0xbe9e0f14]);
+    translate(&words).unwrap();
+}
+
+#[test]
+fn an_and_of_two_masks_into_exec_translates() {
+    let mut words = HALF_67.to_vec();
+    export_v21(&mut words);
+    words.splice(
+        GUARD + 2..GUARD + 5,
+        [
+            0xbf880004, // s_cbranch_execz past the and
+            0xbea8047e, // s_mov_b64 s[40:41], exec
+            0xbeaa047e, // s_mov_b64 s[42:43], exec
+            0x87fe2a28, // s_and_b64 exec, s[40:41], s[42:43]
+            0xbf800000, // s_nop
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn an_or_saveexec_of_all_lanes_translates() {
+    let mut words = HALF_67.to_vec();
+    export_v21(&mut words);
+    words.splice(
+        GUARD + 2..GUARD + 5,
+        [
+            0xbf880003, // s_cbranch_execz past the save
+            0xbeaa25c1, // s_or_saveexec_b64 s[42:43], -1
+            0xbefe042a, // s_mov_b64 exec, s[42:43]
+            0xbf800000, // s_nop
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_mask_andn2_sets_scc_for_a_branch() {
+    let mut words = HALF_67.to_vec();
+    export_v21(&mut words);
+    words.splice(
+        GUARD + 2..GUARD + 5,
+        [
+            0xbf880004, // s_cbranch_execz past the mask
+            0xbea8047e, // s_mov_b64 s[40:41], exec
+            0x8aa87e28, // s_andn2_b64 s[40:41], s[40:41], exec
+            0xbf840001, // s_cbranch_scc0 1
+            0xbf800000, // s_nop
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_uniform_bitmask_andn2_into_vcc_translates() {
+    // Title mesh programs build a 64-bit immediate in s[70:71] and ANDN2 it
+    // with EXEC into VCC. The pair is two Words, not a saved EXEC mask.
+    let mut words = HALF_67.to_vec();
+    export_v21(&mut words);
+    words.splice(
+        GUARD + 2..GUARD + 5,
+        [
+            0xbf880005, // s_cbranch_execz past the mask
+            0xbea80381, // s_mov_b32 s40, 1
+            0xbea90380, // s_mov_b32 s41, 0
+            0x8aea287e, // s_andn2_b64 vcc, exec, s[40:41]
+            0xbf870001, // s_cbranch_vccnz 1
+            0xbf800000, // s_nop
+        ],
+    );
+    translate(&words).unwrap();
+}
+
+#[test]
+fn a_scalar_pair_move_translates() {
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
+    // s_mov_b32 s40, s20; s_mov_b32 s41, 0; s_mov_b64 s[42:43], s[40:41]; s_and_b32 s30, s42, 1
+    words.splice(insert..insert, [0xbea80314, 0xbea90380, 0xbeaa0428, 0x871e812a]);
+    translate(&words).unwrap();
+}
+
+#[test]
+fn an_scc_branch_at_a_loop_header_translates() {
+    // s_bcnt1 sets SCC, then s_cbranch_scc1 is both an early exit and the
+    // target of a counted latch. The header must keep that SCC.
+    let mut words = plain_67();
+    let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
+    words.splice(
+        insert..insert,
+        [
+            0xbe9e0f14, // s_bcnt1_i32_b32 s30, s20
+            0xbf850001, // s_cbranch_scc1 1
+            0xbf800000, // s_nop
+            0xbf84fffd, // s_cbranch_scc0 -3
+        ],
+    );
     translate(&words).unwrap();
 }

@@ -224,7 +224,7 @@ impl Lowering<'_, '_> {
         if ins.mnemonic == "v_cndmask_b32"
             && (!initialized.contains_key(&Reg::VccLo) || ins.enc == Enc::Vop3 && ins.src.get(2) != Some(&Opnd::VccLo))
         {
-            return Err("direct: undefined raster predicate".into());
+            return Err(format!("direct: undefined raster predicate at {:#x}", ins.offset));
         }
         if !(matches!(ins.dst.as_slice(), [Opnd::Vgpr(_) | Opnd::Sgpr(_)]) || compare) {
             return Err(format!("direct: unsupported raster register write for {m} at {:#x}", ins.offset));

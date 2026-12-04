@@ -99,7 +99,7 @@ impl Scope {
         } else if state.defined.contains_key(&Reg::Scc) {
             l.body.read(Reg::Scc, block)
         } else {
-            return Err("direct: raster branch needs a defined uniform SCC".into());
+            return Err(format!("direct: raster branch needs a defined uniform SCC at {:#x}", branch.offset));
         };
         let zero = l.dx.i32(0);
         let predicate = if matches!(branch.mnemonic.as_str(), "s_cbranch_scc1" | "s_cbranch_vccnz") {
@@ -282,8 +282,9 @@ pub(super) fn merge_defs(
     live.retain(|reg, value| {
         let Some(prior) = skipped.get(reg) else {
             return keep_new_vgprs
-                && matches!(reg, Reg::V(_))
-                && matches!(value, Defined::Word | Defined::WaveUniform | Defined::LowHalf);
+                && (matches!(reg, Reg::V(_))
+                    && matches!(value, Defined::Word | Defined::WaveUniform | Defined::LowHalf)
+                    || matches!(reg, Reg::S(_) | Reg::Scc) && matches!(value, Defined::Word));
         };
         match (*value, *prior) {
             (Defined::WaveUniform, Defined::WaveUniform) => true,
@@ -299,14 +300,18 @@ pub(super) fn merge_defs(
                 | Defined::HeapDescriptor(_)
                 | Defined::HeapBufferWord(_)
                 | Defined::BufferCount
-                | Defined::MeshHeapUpper,
+                | Defined::MeshHeapUpper
+                | Defined::VertexExec(_)
+                | Defined::VertexPredicate { .. },
             )
             | (
                 Defined::Descriptor(_)
                 | Defined::HeapDescriptor(_)
                 | Defined::HeapBufferWord(_)
                 | Defined::BufferCount
-                | Defined::MeshHeapUpper,
+                | Defined::MeshHeapUpper
+                | Defined::VertexExec(_)
+                | Defined::VertexPredicate { .. },
                 Defined::Word | Defined::WaveUniform,
             ) => {
                 *value = Defined::Word;
