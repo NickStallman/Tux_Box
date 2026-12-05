@@ -10,6 +10,129 @@ from tools.reference.scarlett_worker_fixture import uav_shader
 
 
 class DirectCompute(unittest.TestCase):
+    def test_pixel_texture_min_requires_covered_defined_nonreturning_inputs(self):
+        from tools.check_direct_raster import texture_min_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for mode in ("full", "mask", "empty", "bounded", "primitive", "quad"):
+                    with self.subTest(narrow=narrow, mode=mode):
+                        source.write_bytes(texture_min_program(mode, wave32=narrow))
+                        result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65 if mode == "quad" else 0, result.stderr)
+            for options in ({"returning": True}, {"undefined": True}, {"mode": "primitive", "unknown_primitive": True}):
+                source.write_bytes(texture_min_program(**options))
+                result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 65, result.stderr)
+
+    def test_mask_changes_join_before_the_ancestor_restore(self):
+        from tools.check_direct_raster import forward_mask_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for expand in (False, True):
+                    with self.subTest(narrow=narrow, expand=expand):
+                        source.write_bytes(forward_mask_program(narrow, restore_local=False, expand=expand))
+                        result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_execz_can_guard_an_existing_selection(self):
+        from tools.check_direct_raster import shared_restore_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for widen in (False, True):
+                    with self.subTest(narrow=narrow, widen=widen):
+                        source.write_bytes(shared_restore_program(narrow, skipped=False, widen=widen, late_skip=True))
+                        result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65 if widen else 0, result.stderr)
+
+    def test_uniform_branch_can_join_at_the_exec_restore(self):
+        from tools.check_direct_raster import guarded_branch_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for taken in (False, True):
+                source.write_bytes(guarded_branch_program(taken, common_restore=True))
+                result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_nested_saveexec_can_share_its_ancestor_restore(self):
+        from tools.check_direct_raster import shared_restore_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for skipped in (False, True):
+                    for widen in (False, True):
+                        with self.subTest(narrow=narrow, skipped=skipped, widen=widen):
+                            source.write_bytes(shared_restore_program(narrow, skipped=skipped, widen=widen))
+                            result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                                    capture_output=True, text=True)
+                            self.assertEqual(result.returncode, 65 if skipped and widen else 0, result.stderr)
+
+    def test_uniform_data_flow_through_ported_numeric_operations(self):
+        from tools.check_direct_raster import uniform_chain_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for varying in (False, True):
+                    with self.subTest(narrow=narrow, varying=varying):
+                        source.write_bytes(uniform_chain_program(narrow, varying=varying))
+                        output = Path(work) / (str(narrow) + str(varying) + ".dxil")
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65 if varying else 0, result.stderr)
+
+    def test_uniform_value_survives_a_strict_subset_of_its_mask(self):
+        from tools.check_direct_raster import uniform_chain_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                source.write_bytes(uniform_chain_program(narrow, nested=True))
+                result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_forward_mask_flow_keeps_exec_inside_the_guard(self):
+        from tools.check_direct_raster import forward_mask_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for shape in ("bounded", "empty", "widen", "scalar_escape"):
+                    with self.subTest(narrow=narrow, shape=shape):
+                        source.write_bytes(forward_mask_program(narrow, shape == "empty", shape == "widen",
+                                                                shape == "scalar_escape"))
+                        output = Path(work) / (str(narrow) + shape + ".dxil")
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65 if shape in ("widen", "scalar_escape") else 0, result.stderr)
+
     def test_dxil_only_compute_cli(self):
         compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
         if not compiler:
@@ -52,6 +175,86 @@ class DirectCompute(unittest.TestCase):
 
 
 class DirectRaster(unittest.TestCase):
+    def test_nested_numeric_arm_can_have_a_guarded_complement(self):
+        from tools.check_direct_raster import unskipped_nested_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for empty in (False, True):
+                    for crossing in (False, True):
+                        with self.subTest(narrow=narrow, empty=empty, crossing=crossing):
+                            source.write_bytes(unskipped_nested_program(narrow, empty, skip_else=True, crossing=crossing))
+                            output = Path(work) / f"{narrow}-{empty}-{crossing}.dxil"
+                            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                            self.assertEqual(result.returncode, 65 if crossing else 0, result.stderr)
+                            self.assertEqual(output.exists(), not crossing)
+
+    def test_guarded_uniform_select_can_feed_readfirstlane(self):
+        from tools.check_direct_raster import combined_vcc_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            for narrow in (False, True):
+                for varying in (False, True):
+                    for sgpr in (False, True):
+                        with self.subTest(narrow=narrow, varying=varying, sgpr=sgpr):
+                            source = Path(work) / "pixel.dxbc"
+                            source.write_bytes(combined_vcc_program(wave32=narrow, varying=varying, firstlane=True,
+                                                                   sgpr_select=sgpr))
+                            output = Path(work) / f"{narrow}-{varying}-{sgpr}.dxil"
+                            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                            self.assertEqual(result.returncode, 65 if varying else 0, result.stderr)
+                            self.assertEqual(output.exists(), not varying)
+
+    def test_guarded_uniform_mask_combinations_keep_their_exec_domain(self):
+        from tools.check_direct_raster import combined_vcc_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for op in ("and", "or", "xor", "andn", "select"):
+                for first in (False, True):
+                    for second in (False, True):
+                        for narrow in (False, True):
+                            with self.subTest(op=op, first=first, second=second, narrow=narrow):
+                                source.write_bytes(combined_vcc_program(first, second, op, narrow))
+                                output = Path(work) / f"{op}-{first}-{second}-{narrow}.dxil"
+                                result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                                self.assertEqual(result.returncode, 0, result.stderr)
+                                self.assertTrue(output.exists())
+                for invalid in ("varying", "escape"):
+                    with self.subTest(op=op, invalid=invalid):
+                        source.write_bytes(combined_vcc_program(op=op, **{invalid: True}))
+                        output = Path(work) / f"{op}-{invalid}.dxil"
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65, result.stderr)
+                        self.assertFalse(output.exists())
+
+    def test_guarded_quad_broadcasts_keep_inactive_sources_zero(self):
+        from tools.check_direct_raster import GUARDED_QUADS, guarded_quad_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for name, lane, narrow, empty in GUARDED_QUADS:
+                with self.subTest(name=name):
+                    source.write_bytes(guarded_quad_program(lane, narrow, empty))
+                    output = Path(work) / (name + ".dxil")
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+            source.write_bytes(guarded_quad_program(pattern=0x801b))
+            output = Path(work) / "invalid.dxil"
+            result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 65, result.stderr)
+            self.assertFalse(output.exists())
+
     def test_vertex_cmpx_preserves_only_unwritten_vcc(self):
         from tools.check_direct_raster import flat_heap_texel_vertex_program
         compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")

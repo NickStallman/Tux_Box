@@ -67,10 +67,11 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
             if !(8..=104).contains(&base) || layout.takes_sgpr(base) {
                 return Err("direct: invalid mesh resource heap argument".into());
             }
-            let root = ex.root_sig.as_ref().expect("verified mesh root");
-            if root.params.iter().any(|p| {
-                matches!(p.kind, crate::meta::RootParamKind::Descriptor { kind: 3, register: 0 | 1, space: 32766 })
-                    && !matches!(p.visibility, 0 | 7)
+            if ex.root_sig.as_ref().is_some_and(|root| {
+                root.params.iter().any(|p| {
+                    matches!(p.kind, crate::meta::RootParamKind::Descriptor { kind: 3, register: 0 | 1, space: 32766 })
+                        && !matches!(p.visibility, 0 | 7)
+                })
             }) {
                 return Err("direct: mesh heap table is hidden from the mesh stage".into());
             }

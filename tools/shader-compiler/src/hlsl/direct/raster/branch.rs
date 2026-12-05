@@ -266,6 +266,10 @@ impl Forward {
         self.pending.first_key_value().map(|(&index, _)| index)
     }
 
+    pub fn join_start(&self, at: usize) -> Option<usize> {
+        self.pending.get(&at)?.first().map(|scope| scope.start)
+    }
+
     pub fn ended(&mut self) {
         self.no_fallthrough = true;
     }

@@ -211,35 +211,63 @@ impl QuadExec {
 }
 
 impl QuadExec {
+    pub(in super::super) fn existing_guard(
+        &self,
+        at: usize,
+        target: usize,
+        defined: &BTreeMap<Reg, Defined>,
+    ) -> Predicated {
+        Predicated {
+            start: at,
+            target,
+            skip: Some(super::super::resource_region::Skip { at, end: target, quad: true }),
+            alternate: None,
+            entry: self.exec,
+            incoming: Vec::new(),
+            defined: defined.clone(),
+        }
+    }
+
     /// Narrow an already guarded arm without introducing a separate restore.
     /// Only the parent's terminal restore may be shared by these empty edges.
     pub(in super::super) fn narrow_chain(
         &mut self,
         l: &mut Lowering,
         block: usize,
-        defined: &BTreeMap<Reg, Defined>,
+        defined: &mut BTreeMap<Reg, Defined>,
         target: usize,
     ) -> Result<Option<Predicated>, String> {
         let at = l.current;
         let cmp = &l.em.insns[at];
         let Some(skip) = l.em.insns.get(at + 1) else { return Ok(None) };
-        if !kill::supported_comparison(cmp)
-            || skip.mnemonic != "s_cbranch_execz"
-            || skip.aux.imm <= 0
-            || branch::target(&l.em.insns, skip)? != target
-        {
+        let save = if self.narrow { "s_and_saveexec_b32" } else { "s_and_saveexec_b64" };
+        if !(kill::supported_comparison(cmp) || cmp.mnemonic == save) {
             return Ok(None);
         }
+        let skipped = skip.mnemonic == "s_cbranch_execz";
+        if skipped {
+            if skip.aux.imm <= 0 || branch::target(&l.em.insns, skip)? != target {
+                return Ok(None);
+            }
+            if !super::super::mask_flow::bounded(&l.em.insns, at + 2, target, self.narrow)
+                && !super::super::resource_region::fixed_body(l, at + 2, target, false)
+            {
+                return Ok(None);
+            }
+        }
         let entry = self.exec;
-        let bit = kill::compare(l, block, cmp, defined)?;
+        let prior = defined.clone();
+        let bit = self.select_kill(l, block, cmp, defined)?;
         self.exec = Mask { lanes: Lanes::Selected, bit, uniform: None };
+        l.body.write(Reg::ExecLo, block, bit);
         Ok(Some(Predicated {
+            start: at,
             target,
-            skip: Some(super::super::resource_region::Skip { at: at + 1, end: target, quad: true }),
+            skip: skipped.then_some(super::super::resource_region::Skip { at: at + 1, end: target, quad: true }),
             alternate: None,
             entry,
             incoming: Vec::new(),
-            defined: defined.clone(),
+            defined: prior,
         }))
     }
 }

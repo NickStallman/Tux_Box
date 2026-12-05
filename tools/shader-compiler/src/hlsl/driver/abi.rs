@@ -25,8 +25,19 @@ pub(in crate::hlsl) fn root_address_sgprs(ex: &ShaderExtract) -> Vec<u8> {
 
 /// The sampler heap base of a mesh program, from its one FSSM class-6 row.
 pub(in crate::hlsl) fn mesh_sampler_heap_base(ex: &ShaderExtract) -> Option<u8> {
-    if ex.stage != Stage::Mesh || ex.root_sig.as_ref()?.flags & 0x800 == 0 {
+    if ex.stage != Stage::Mesh || ex.root_sig.as_ref().is_some_and(|root| root.flags & 0x800 == 0) {
         return None;
+    }
+    if ex.root_sig.is_none() {
+        if ex.required_features? & (1 << 26) == 0 {
+            return None;
+        }
+        let mut rows = tuxbox_dxbc::compute_table::user_data_records(&ex.fssm)?.filter(|&[c, ..]| c == 6);
+        let [6, 0, 1, 0, loc] = rows.next()? else { return None };
+        if rows.next().is_some() {
+            return None;
+        }
+        return u8::try_from(loc & 0xff).ok()?.checked_add(8);
     }
     compute_user_sgpr(ex, 6)?.checked_add(8)
 }
@@ -143,9 +154,10 @@ pub(in crate::hlsl) fn mesh_heap_base(ex: &ShaderExtract) -> Option<u8> {
     if ex.stage != Stage::Mesh || ex.required_features? & (1 << 25) == 0 {
         return None;
     }
-    let root = ex.root_sig.as_ref()?;
     // Root flag 0x400 is RESOURCE_HEAP_DIRECTLY_INDEXED.
-    if root.flags & 0x400 == 0 {
+    // Without a captured root the feature bit and FSSM row declare the
+    // compiler interface. A supplied root must still permit direct indexing.
+    if ex.root_sig.as_ref().is_some_and(|root| root.flags & 0x400 == 0) {
         return None;
     }
     let mut rows = tuxbox_dxbc::compute_table::user_data_records(&ex.fssm)?.filter(|&[class, ..]| class == 5);

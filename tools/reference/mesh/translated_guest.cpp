@@ -48,6 +48,7 @@ static void run(const char* name, bool draw, bool clipped, FILE* file) {
     ComPtr<ID3D12Device> provider;
     check(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&provider)), "desktop device");
     const bool bound = id.find("bound-") != std::string::npos;
+    const bool heapRead = id.find("heap-") != std::string::npos;
     D3D12_ROOT_PARAMETER params[3]{};
     auto& parameter = params[0];
     parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
@@ -59,6 +60,7 @@ static void run(const char* name, bool draw, bool clipped, FILE* file) {
     params[2].Constants = {33, 1, 2};
     params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
     D3D12_ROOT_SIGNATURE_DESC desc{bound ? 3u : 1u, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    if (heapRead) desc.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(0x400);
     ComPtr<ID3DBlob> blob;
     check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "serialize root");
     ComPtr<ID3D12RootSignature> root;
@@ -113,6 +115,33 @@ static void run(const char* name, bool draw, bool clipped, FILE* file) {
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     ComPtr<ID3D12Resource> raw;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    if (heapRead) {
+        raw = buffer(owner.Get(), D3D12_HEAP_TYPE_UPLOAD);
+        const float data[]{3.f, -1.f};
+        void* address{};
+        check(raw->Map(0, &none, &address), "map mesh heap SRV");
+        std::memcpy(address, data, sizeof(data));
+        raw->Unmap(0, nullptr);
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 101,
+                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        check(owner->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)), "mesh descriptor heap");
+        auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+        const UINT increment = owner->GetDescriptorHandleIncrementSize(heapDesc.Type);
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R32_TYPELESS;
+        view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Buffer.NumElements = 1;
+        view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        for (UINT slot = 0; slot <= 100; ++slot) {
+            view.Buffer.FirstElement = slot == 100 && id.find("heap-empty-") == std::string::npos ? 0 : 1;
+            owner->CreateShaderResourceView(raw.Get(), &view, handle);
+            handle.ptr += increment;
+        }
+        ID3D12DescriptorHeap* heaps[]{heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+    }
     if (bound) {
         raw = buffer(owner.Get(), D3D12_HEAP_TYPE_UPLOAD);
         const float data[]{-19.f, id.find("bound-raw-") != std::string::npos ? -3.f : 1.f};
@@ -172,15 +201,15 @@ int main() {
                                  "plain-129", "swizzle-129", "bad-index", "half-3", "half-67", "half-128",
                                  "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128",
                                  "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3",
-                                 "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67", "scalar-first-3", "scalar-first-67", "scalar-branch-first-67"}) {
+                                 "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67", "scalar-first-3", "scalar-first-67", "scalar-branch-first-67", "heap-3", "heap-empty-3"}) {
             const std::string id(name);
             const bool draw = id != "bad-index" && id.find("-0") == std::string::npos
-                && id.find("-129") == std::string::npos && id != "bound-raw-3" && id != "bound-constants-3";
+                && id.find("-129") == std::string::npos && id != "bound-raw-3" && id != "bound-constants-3" && id != "heap-empty-3";
             run(name, draw, false, file);
             run(name, draw, true, file);
             if (id.rfind("plain-", 0) == 0 || id == "bad-index" || id == "clip-attributes-3" || id == "scratch-3"
                 || id.rfind("branch-", 0) == 0 || id.rfind("count-", 0) == 0 || id.rfind("guard-first-", 0) == 0 || id.rfind("scalar-", 0) == 0
-                || id == "wide-128" || id == "widest-128" || id.rfind("bound-", 0) == 0) {
+                || id == "wide-128" || id == "widest-128" || id.rfind("bound-", 0) == 0 || id.rfind("heap-", 0) == 0) {
                 const auto direct = "direct-" + id;
                 run(direct.c_str(), draw, false, file);
                 run(direct.c_str(), draw, true, file);

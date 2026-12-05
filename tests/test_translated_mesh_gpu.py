@@ -8,6 +8,42 @@ import unittest
 from tools.check_translated_mesh_gpu import CASES, assemble, program, shader, validate
 
 class TranslatedMeshControlTests(unittest.TestCase):
+    def test_mesh_heap_declaration_requires_the_feature_bit(self):
+        from examples.lanes.raster_fixture import mesh_heap_read
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        data = mesh_heap_read()
+        count, = struct.unpack_from("<I", data, 28)
+        feature = next(at + 8 for at in struct.unpack_from(f"<{count}I", data, 32)
+                       if data[at:at + 4] == b"SFI0")
+        with TemporaryDirectory() as work:
+            source, output = Path(work) / "mesh.dxbc", Path(work) / "mesh.dxil"
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    changed = bytearray(data)
+                    if not enabled:
+                        struct.pack_into("<Q", changed, feature, 0)
+                    source.write_bytes(changed)
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if enabled else 65, result.stderr)
+
+    def test_mesh_declared_bindings_match_the_verified_root(self):
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        assembler = shutil.which("llvm-mc")
+        if not compiler or not assembler:
+            self.skipTest("requires xshader and llvm-mc")
+        words = assemble(assembler, program(3, bound=True))
+        with TemporaryDirectory() as work:
+            outputs = []
+            for rooted in (True, False):
+                source, output = Path(work) / "mesh.dxbc", Path(work) / "mesh.dxil"
+                source.write_bytes(shader(words, bound=True, rooted=rooted))
+                result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append(output.read_bytes())
+            self.assertEqual(outputs[0], outputs[1])
+
     def test_cross_wave_triangle_and_invalid_index(self):
         self.assertIn("v_mov_b32 v27, 0x4210440", program(67))
         self.assertIn("v_cmp_eq_u32 vcc, 127, v26", program(128, True))

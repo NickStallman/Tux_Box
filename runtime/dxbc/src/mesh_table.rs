@@ -77,7 +77,19 @@ impl MeshLayout {
         Self::read_stage(program, resources, root, false)
     }
 
+    /// The mesh compiler's declared interface, cross-checked between FSSM
+    /// user data, used resources and PSV. This does not validate a pipeline
+    /// root: the runtime must still call [`Self::from_shader`] with that root.
+    #[must_use]
+    pub fn declared(program: &[u8], resources: &[[u32; 4]]) -> Option<Self> {
+        Self::collect_stage(program, resources, None, false)
+    }
+
     fn read_stage(program: &[u8], resources: &[[u32; 4]], root: &RootSig, pixel: bool) -> Option<Self> {
+        Self::collect_stage(program, resources, Some(root), pixel)
+    }
+
+    fn collect_stage(program: &[u8], resources: &[[u32; 4]], root: Option<&RootSig>, pixel: bool) -> Option<Self> {
         let used = records(program)?;
         let user: BTreeSet<_> = user_data_records(program)?.collect();
         if used.len() > 128 || resources.len() > 128 {
@@ -110,6 +122,7 @@ impl MeshLayout {
         let mut used_resources = BTreeSet::new();
         let mut sgprs = BTreeMap::new();
         let mut parameter_sgprs = BTreeMap::new();
+        let mut parameter_kinds = BTreeMap::new();
         for [class, offset, register, shape, location] in used {
             if class == 0x401 {
                 // A static sampler: the console inlines its state in the code.
@@ -121,10 +134,14 @@ impl MeshLayout {
                 continue;
             }
             let index = (location >> 16) as usize;
-            let root_param = root.params.get(index)?;
+            let root_param = match root {
+                Some(root) => Some(root.params.get(index)?),
+                None if index < 64 => None,
+                None => return None,
+            };
             let sgpr = (((location >> 8) & 0xff) as u8).checked_add(8)?;
             if sgpr >= 104
-                || (root_param.visibility != 0 && root_param.visibility != own_visibility)
+                || root_param.is_some_and(|p| p.visibility != 0 && p.visibility != own_visibility)
                 || parameter_sgprs.insert(index, sgpr).is_some_and(|old| old != sgpr)
             {
                 return None;
@@ -145,8 +162,19 @@ impl MeshLayout {
                 (0x302, 4, 0) => (2, 1),
                 (0x100, 4, 1) => (4, 2),
                 (2, 4, 0) => {
-                    let RootParamKind::Constants { num32, .. } = root_param.kind else {
-                        return None;
+                    let num32 = match root_param.map(|p| &p.kind) {
+                        Some(RootParamKind::Constants { num32, .. }) => *num32,
+                        Some(_) => return None,
+                        None => {
+                            let mut rows = user
+                                .iter()
+                                .filter(|r| r[0] == 0 && r[1] == 0 && r[3] == register && r[4] == location >> 8);
+                            let count = rows.next()?[2];
+                            if rows.next().is_some() {
+                                return None;
+                            }
+                            count
+                        }
                     };
                     if !(1..=4).contains(&num32) {
                         return None;
@@ -173,8 +201,8 @@ impl MeshLayout {
                     return None;
                 }
             }
-            match &root_param.kind {
-                RootParamKind::Table(_)
+            let kind = match root_param.map(|p| &p.kind) {
+                None | Some(RootParamKind::Table(_))
                     if matches!(class, 0x300 | 0x302 | 0x303)
                         && offset % 8 == 0
                         && user.contains(&[3, offset, 1, register, location >> 8]) =>
@@ -197,40 +225,51 @@ impl MeshLayout {
                         space,
                         offset_in_table: offset / 8,
                     });
+                    0
                 }
-                RootParamKind::Descriptor { kind: 3, register: original, space: original_space }
+                None | Some(RootParamKind::Descriptor { kind: 3, .. })
                     if class == 0x100 && offset == 0 && user.contains(&[1, 0, 2, register, location >> 8]) =>
                 {
                     if result.raw.insert(sgpr, (register, space)).is_some() {
                         return None;
                     }
-                    if (register, space) != (*original, *original_space) {
+                    if root_param.is_some_and(|p| {
+                        !matches!(p.kind, RootParamKind::Descriptor { register: r, space: s, .. }
+                            if (r, s) == (register, space))
+                    }) {
                         result.replacements.insert(index, RootParamKind::Descriptor { kind: 3, register, space });
                     }
+                    1
                 }
-                RootParamKind::Constants { register: original, space: original_space, num32 }
-                    if class == 2 && offset == 0 && user.contains(&[0, 0, *num32, register, location >> 8]) =>
+                None | Some(RootParamKind::Constants { .. })
+                    if class == 2 && offset == 0 && user.contains(&[0, 0, width, register, location >> 8]) =>
                 {
-                    if result.constants.insert(sgpr, (register, space, *num32)).is_some() {
+                    if result.constants.insert(sgpr, (register, space, width)).is_some() {
                         return None;
                     }
-                    if (register, space) != (*original, *original_space) {
-                        result.replacements.insert(index, RootParamKind::Constants { register, space, num32: *num32 });
+                    if root_param.is_some_and(|p| {
+                        !matches!(p.kind, RootParamKind::Constants { register: r, space: s, .. }
+                            if (r, s) == (register, space))
+                    }) {
+                        result.replacements.insert(index, RootParamKind::Constants { register, space, num32: width });
                     }
+                    2
                 }
-                RootParamKind::Table(_) | RootParamKind::Constants { .. } | RootParamKind::Descriptor { .. } => {
-                    return None;
-                }
+                _ => return None,
+            };
+            if parameter_kinds.insert(index, kind).is_some_and(|old| old != kind) {
+                return None;
             }
         }
         for (index, mut used) in ranges {
-            let RootParamKind::Table(original) = &root.params[index].kind else {
-                return None;
-            };
             used.sort_by_key(|r| r.offset_in_table);
             if used.windows(2).any(|p| p[0].offset_in_table == p[1].offset_in_table) {
                 return None;
             }
+            let Some(root) = root else { continue };
+            let RootParamKind::Table(original) = &root.params[index].kind else {
+                return None;
+            };
             if used
                 .iter()
                 .any(|r| table_slot(original, r.offset_in_table) != Some((r.range_type, r.base_register, r.space)))

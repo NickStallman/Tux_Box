@@ -402,6 +402,42 @@ pub(super) fn bit_atomic(ins: &Insn) -> bool {
     ins.enc == Enc::Mubuf && matches!(ins.mnemonic.as_str(), "buffer_atomic_and" | "buffer_atomic_or")
 }
 
+pub(super) fn image_update(ins: &Insn) -> bool {
+    matches!(ins.mnemonic.as_str(), "image_store" | "image_atomic_umin")
+}
+
+/// A non-returning minimum of one uint in a fixed 2D UAV. The common image
+/// lowering predicates the atomic on EXEC; the caller proves pixel coverage.
+pub(super) fn texture_min(
+    l: &mut Lowering,
+    block: usize,
+    ins: &Insn,
+    defined: &BTreeMap<Reg, Defined>,
+) -> Result<(usize, [tuxbox_dxil::module::Value; 6]), String> {
+    let ([Opnd::Vgpr(data)], [addresses @ .., Opnd::Sgpr(base), Opnd::Sgpr(_)]) =
+        (ins.dst.as_slice(), ins.src.as_slice())
+    else {
+        return Err("direct: unsupported texture atomic operands".into());
+    };
+    if !matches!(l.em.res.get(&l.current).map(Vec::as_slice), Some([Res::Uav(_, 1)]))
+        || ins.aux.imm != 1
+        || ins.aux.mask != 1
+        || ins.raw[0] & (1 << 13) != 0
+        || ins.raw[1] >> 30 != 0
+        || l.em.msel.contains_key(&l.current)
+    {
+        return Err("direct: raster texture atomic needs a non-returning one-word fixed 2D UAV update".into());
+    }
+    check_descriptor(*base, 8, defined)?;
+    let mut inputs = [l.dx.i32(0); 6];
+    for (k, value) in (0u8..3).zip(&mut inputs) {
+        let source = if k < 2 { image_address(ins, addresses, k)? } else { Opnd::Vgpr(*data) };
+        l.check_raster_operand(&source, defined)?;
+        *value = l.read(block, &source)?;
+    }
+    Ok((l.image(l.current, block)?, inputs))
+}
+
 /// A full four-channel write to a fixed 2D UAV. Track every source consumed
 /// by the side effect even if the shader exports an unrelated color.
 pub(super) fn texture_write(

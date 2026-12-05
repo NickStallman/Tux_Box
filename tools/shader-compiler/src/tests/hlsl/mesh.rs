@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn declared_mesh_heap_needs_feature_and_unique_user_data() {
+    let mut ex = heap_extract(&[[5, 0, 1, 0, 0x0e]], 0x400, &[]);
+    ex.root_sig = None;
+    assert_eq!(super::super::mesh_heap_base(&ex), Some(22));
+    ex.required_features = Some(0);
+    assert_eq!(super::super::mesh_heap_base(&ex), None);
+    let mut duplicated = heap_extract(&[[5, 0, 1, 0, 0x0e], [5, 0, 1, 0, 0x0e]], 0x400, &[]);
+    duplicated.root_sig = None;
+    assert_eq!(super::super::mesh_heap_base(&duplicated), None);
+    // Supplying a root still requires its directly-indexed flag.
+    assert_eq!(super::super::mesh_heap_base(&heap_extract(&[[5, 0, 1, 0, 0x0e]], 0, &[])), None);
+    let mut sampler = heap_extract(&[[6, 0, 1, 0, 16]], 0x800, &[]);
+    sampler.required_features = Some(1 << 26);
+    sampler.root_sig = None;
+    assert_eq!(super::super::mesh_sampler_heap_base(&sampler), Some(24));
+    sampler.required_features = Some(0);
+    assert_eq!(super::super::mesh_sampler_heap_base(&sampler), None);
+}
+
+#[test]
 fn launch_requires_the_packed_group_and_wave64_lane_definitions() {
     let words: [u32; 10] = [
         0xd7650000, 0x000100c1, // v0 = mbcnt_lo(-1, 0)
@@ -820,4 +840,13 @@ fn host_layout_rewrites_a_title_table_register() {
     let host = crate::hlsl::mesh_bindings::host_layout(&ex).unwrap();
     assert!(host.replacements.is_empty());
     assert_eq!(host.tables[&(17, 64)].register, 7);
+    // The compiler consumes the declared interface. Actual pipeline roots
+    // still go through the runtime's root-aware layout validation.
+    ex.root_sig = None;
+    let declared = crate::hlsl::mesh_bindings::host_layout(&ex).unwrap();
+    assert!(declared.replacements.is_empty());
+    assert_eq!(declared.tables[&(17, 64)].register, host.tables[&(17, 64)].register);
+    assert_eq!(declared.tables[&(17, 64)].space, host.tables[&(17, 64)].space);
+    assert_eq!(declared.tables[&(17, 64)].parameter, host.tables[&(17, 64)].parameter);
+    assert_eq!(declared.constants, host.constants);
 }

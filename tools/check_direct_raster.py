@@ -34,6 +34,37 @@ def program(stage, code, inputs, outputs, enabled=0, depth_control=0, wave32=Fal
     return container(stage << 16 | 0x60, data, parts)
 
 
+def texture_min_program(mode="full", *, wave32=False, returning=False, undefined=False, unknown_primitive=False):
+    # Integer texel coordinates and a value that crosses the initial value 17.
+    code = [*SAMPLER_PIXEL_CODE[:4], 0x7e0c0f02, 0x7e0e0f03, 0x4a080c89]
+    if mode != "full":
+        code += [0xbe94037e if wave32 else 0xbe94047e]
+        if mode == "quad":
+            code += [0xbefe097e if wave32 else 0xbefe0a7e]
+        elif mode == "bounded":
+            code += [0x36100c81, 0x7d8a1080, 0x877e6a7e if wave32 else 0x87fe6a7e,
+                     0xbe96037e if wave32 else 0xbe96047e, 0x36100c84, 0x7daa1080]
+        else:
+            code += [0x36100c81, 0x7daa1080 if mode in ("mask", "primitive") else 0x7da41082]
+        if mode == "primitive":
+            code[0] = 0xbe800312
+            code += [0xbf880003, 0xbefc0311 if unknown_primitive else 0xbefc0313]
+    code += [0xf0541108 | (0x2000 if returning else 0), 0x00010406 if not undefined else 0x00010418]
+    if mode == "bounded":
+        code += [0xbefe0316 if wave32 else 0xbefe0416]
+    if mode != "full":
+        code += [0xbefe0314 if wave32 else 0xbefe0414]
+    code += [0xf8001801, 2, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302, wave32=wave32,
+                   user=[[3, 0, 1, 0, 18]] if mode == "primitive" else SAMPLER_PIXEL_USER,
+                   used=[[0x303, 0, 0, 0, 0x11208 if mode == "primitive" else 0x10908]], bindings=[[6, 1, 0, 0]])
+
+
+TEXTURE_MINS = tuple((f"uav_atomic_{mode}_{int(narrow)}", mode, narrow)
+                     for mode in ("full", "mask", "empty", "bounded", "primitive") for narrow in (False, True))
+
+
 def survivor_execz_program(empty=True, predicate=False):
     # Removed lanes and survivors are disjoint. A write in their
     # intersection leaves v8 intact even with an undefined VGPR source.
@@ -151,6 +182,61 @@ def counted_resource_loop_program(kind="cbv", whole_quad=True, clobber_descripto
                    user=user, used=used, bindings=bindings)
 
 
+def forward_mask_program(wave32=False, empty=False, widen=False, scalar_escape=False, restore_local=True, expand=False):
+    # Inside an EXECZ arm, a local save bounds a second selection. Restoring
+    # it is safe for skipped quads; restoring the outer mask here is not.
+    mov = 0x0300 if wave32 else 0x0400
+    body = [0xbe96007e | mov, 0x7d840e80,
+            0xbefe0014 | mov if widen else (0x877e6a7e if wave32 else 0x87fe6a7e),
+            *((0xbefe097e if wave32 else 0xbefe0a7e,) if expand else ()),
+            0x7e100297, *((0xbefe0016 | mov,) if restore_local else ()), 0x4a101081]
+    if scalar_escape:
+        body.append(0xbe800397)
+    code = (0xbe94007e | mov, 0x7e0c0f02, 0x360e0c81, 0x360c0c80 if empty else 0x360c0c84,
+            0x7e10028b, 0x7daa0c80, 0xbf880000 + len(body), *body, 0xbefe0014 | mov,
+            *((0x7e100200,) if scalar_escape else ()), 0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+SHARED_RESTORES = tuple(
+    (f"shared_restore_{kind}_{int(narrow)}_{int(empty)}", narrow, empty,
+     kind == "skip", kind == "wide", kind == "late")
+    for kind in ("skip", "plain", "wide", "late") for narrow in (False, True) for empty in (False, True)
+)
+
+
+def shared_restore_program(wave32=False, empty=False, skipped=True, widen=False, late_skip=False):
+    body = [0x7d840e80, 0xbe963c6a if wave32 else 0xbe96246a]
+    inner = ([0xbefe0316 if wave32 else 0xbefe0416] if widen else []) + [0xbe800397, 0x7e100200]
+    if late_skip:
+        body.append(0xbf800000)
+    if skipped or late_skip:
+        body.append(0xbf880000 + len(inner))
+    body += inner
+    code = (0xbe94037e if wave32 else 0xbe94047e, 0x7e0c0f02, 0x360e0c81,
+            0x360c0c80 if empty else 0x360c0c84, 0x7e10028b, 0x7daa0c80,
+            0xbf880000 + len(body), *body, 0xbefe0314 if wave32 else 0xbefe0414,
+            0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def uniform_chain_program(wave32=False, empty=False, varying=False, nested=False):
+    body = (0x7e120c08 if not varying else 0x7e120302, 0xd5510009, 0x03c9e509,
+            0xd5540009, 0x02010109, 0x7e126709, 0x7e124909, 0x7c0412f2,
+            0xbf860001, 0x7e100297, 0xbf800000)
+    if nested:
+        body = (*body[:7], 0xbe96037e if wave32 else 0xbe96047e, 0x7daa0e80, 0xbf880004,
+                *body[7:], 0xbefe0316 if wave32 else 0xbefe0416)
+    code = (0x7e0c0f02, 0x360e0c81, 0x360c0c80 if empty else 0x360c0c84, 0x7e10028b,
+            0xbe94037e if wave32 else 0xbe94047e, 0x7daa0c80, 0xbf880000 + len(body),
+            *body, 0xbefe0314 if wave32 else 0xbefe0414, 0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
 def guarded_scalar_program(export_value=()):
     # Quads with x & 4 clear skip both the scalar write and its vector use.
     code = (0xbe94047e, 0x7e0c0f02, 0x360c0c84, 0x7e10028b, 0x7daa0c80, 0xbf880002,
@@ -158,11 +244,11 @@ def guarded_scalar_program(export_value=()):
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
 
 
-def guarded_branch_program(taken=True, escaping=False, immediate=False):
+def guarded_branch_program(taken=True, escaping=False, immediate=False, common_restore=False):
     # Only quads with X bit two set execute the scalar comparison and branch.
     # The skipped branch must preserve v8's incoming value of eleven.
     inner = (0xbe800397 if taken else 0xbe80038b, 0xb4800017 if immediate else 0xbf069700,
-             0xbf840001 if not escaping else 0xbf840003, 0x7e100200, 0xbefd0380)
+             0xbf840003 if escaping else 0xbf840002 if common_restore else 0xbf840001, 0x7e100200, 0xbefd0380)
     code = (0xbe94047e, 0x7e0c0f02, 0x360c0c84, 0x7e10028b, 0x7daa0c80, 0xbf880005,
             *inner, 0xbefe0414, 0xf800180f, 0x08080808, 0xbf810000)
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
@@ -176,6 +262,14 @@ MASK_SELECTIONS = tuple(
 GUARDED_VCCS = tuple(
     (f"guarded_vcc_{int(taken)}_{int(narrow)}_{int(empty)}", taken, narrow, empty)
     for taken in (False, True) for narrow in (False, True) for empty in (False, True)
+)
+COMBINED_VCCS = tuple(
+    (f"guarded_combine_{op}_{int(first)}_{int(second)}_{int(narrow)}_{int(empty)}_{int(firstlane)}",
+     first, second, op, narrow, empty, firstlane)
+    for op in ("and", "or", "xor", "andn", "select")
+    for first in (False, True) for second in (False, True) for narrow in (False, True)
+    for empty in (False, True) for firstlane in (False, True)
+    if not empty or first and not second
 )
 
 
@@ -198,6 +292,44 @@ def guarded_vcc_program(taken=True, wave32=False, empty=False, varying=False, es
         code = [masks.get(word, word) for word in code]
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def combined_vcc_program(first=True, second=False, op="and", wave32=False, empty=False, varying=False, escape=False,
+                         firstlane=False, sgpr_select=False):
+    # A root word supplies two uniform comparisons inside selected quads.
+    # Their truth values remain dynamic until the draw binds that root word.
+    code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty else 0x360c0c84,
+            0x7e10028b, 0xbea8047e, 0x7daa0c80, 0xbf880000, 0xbe860308,
+            0xd4c20000, 0x02000c80 | int(first), 0xd4c20002,
+            (0x02020e80 if varying else 0x02000c80) | int(second)]
+    opcode = {"and": 0x87800200, "or": 0x88800200, "xor": 0x89800200,
+              "andn": 0x8a800200, "select": 0x85800200}[op]
+    if op == "select":
+        code += [0xbf068106]
+    code += [opcode, 0x87ea007e]
+    if firstlane:
+        code += [0xd501000a, 0x00012e91 if sgpr_select else 0x01a92e91, 0x7e0c050a, 0x7e100206]
+    elif not escape:
+        code += [0xbf860001, 0x7e100297, 0xbf800000]
+    code[6] |= len(code) - 7
+    code += [0xbefe0428]
+    if escape:
+        code += [0xbf860001, 0x7e100297]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbefe0428: 0xbefe0328, 0x87ea007e: 0x876a007e,
+                 opcode: opcode & ~(1 << 23)}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def combined_vcc_result(first, second, op, clipped, firstlane):
+    a, b = first != clipped, second != clipped
+    flag = {"and": a and b, "or": a or b, "xor": a != b, "andn": a and not b,
+            "select": a if not clipped else b}[op]
+    return 23 if flag else 17 if firstlane else 11
 
 
 def selected_mask_program(condition=True, invert=False, wave32=False, empty=False):
@@ -233,7 +365,7 @@ def guarded_cube_program():
                    user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
 
 
-def unskipped_nested_program(wave32=False, empty=False, escape=False):
+def unskipped_nested_program(wave32=False, empty=False, escape=False, skip_else=False, crossing=False):
     # The outer arm can be skipped. Its inner if/else always executes its
     # scalar mask instructions, including comparisons into an SGPR pair.
     code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty else 0x360c0c84,
@@ -241,6 +373,9 @@ def unskipped_nested_program(wave32=False, empty=False, escape=False):
             0xbea8047e, 0x7daa0c80, 0xbf880000, 0xbe860397, 0xbeaa047e, 0x7daa0e80,
             0xd4c20000, 0x02020e81, 0xd5010008, 0x00021509,
             0x8afe7e2a, 0xd4c20000, 0x02020e80, 0xd5010008, 0x0002130a, 0xbefe042a]
+    if skip_else:
+        at = code.index(0x8afe7e2a) + 1
+        code.insert(at, 0xbf880000 | (len(code) - at - 1 + int(crossing)))
     code[9] |= len(code) - 10
     code += [0xbefe0428]
     if escape:
@@ -252,6 +387,53 @@ def unskipped_nested_program(wave32=False, empty=False, escape=False):
         code = [masks.get(word, word) for word in code]
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+GUARDED_QUADS = tuple((f"guarded_quad_{lane}_{int(narrow)}_{int(empty)}", lane, narrow, empty)
+                      for lane in range(4) for narrow in (False, True) for empty in (False, True))
+
+
+def guarded_quad_program(lane=0, wave32=False, empty=False, pattern=None):
+    # Whole quads establish X + 1 before two nested masks. Odd rows read
+    # one quad lane; a source lane outside EXEC contributes zero.
+    code = [0xbea8047e, 0xbefe0a7e, 0x7e0c0f02, 0x7e0e0f03, 0x4a120c81,
+            0x360c0c80 if empty else 0x360c0c84, 0x360e0e81, 0x7e10028b,
+            0xbeaa047e, 0x7daa0c80, 0xbf880000]
+    outer = len(code) - 1
+    code += [0xbeac047e, 0x7daa0e80, 0xbf880000]
+    inner = len(code) - 1
+    code += [0xbe800397, 0xd8d40000 | (0x8000 + lane * 0x55 if pattern is None else pattern),
+             0x08000009, 0xbf8cc07f]
+    code[inner] |= len(code) - inner - 1
+    code += [0xbefe042c]
+    code[outer] |= len(code) - outer - 1
+    code += [0xbefe042a, 0xbefe0428, 0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbefe0a7e: 0xbefe097e, 0xbeaa047e: 0xbeaa037e,
+                 0xbeac047e: 0xbeac037e, 0xbefe042c: 0xbefe032c,
+                 0xbefe042a: 0xbefe032a, 0xbefe0428: 0xbefe0328}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def guarded_quad_reference(lane, empty):
+    return ("uint4 main(float4 p : SV_Position) : SV_Target {\n"
+            "    uint x = (uint)p.x, y = (uint)p.y;\n"
+            f"    uint q = QuadReadLaneAt((y & 1u) ? x + 1u : 0u, {lane}u);\n"
+            f"    return (x & 4u) && (y & 1u) && {str(not empty).lower()} ? q.xxxx : 11u.xxxx;\n"
+            "}\n")
+
+
+def combined_vcc_reference(first, second, op, empty, firstlane):
+    predicate = {"and": "a && b", "or": "a || b", "xor": "a != b", "andn": "a && !b",
+                 "select": "index ? a : b"}[op]
+    return ("cbuffer Choice : register(b500) { uint index; };\n"
+            "uint4 main(float4 p : SV_Position) : SV_Target {\n"
+            f"    bool a = index == {int(first)}u, b = index == {int(second)}u;\n"
+            f"    uint value = ({predicate}) ? 23u : {17 if firstlane else 11}u;\n"
+            f"    return ((uint)p.x & 4u) && {str(not empty).lower()} ? value.xxxx : 11u.xxxx;\n"
+            "}\n")
 
 
 NESTED_GUARDS = (
@@ -808,6 +990,8 @@ def programs(packed=False):
                          *store[9:11], 0xbefe0414, *store[11:])
         shaders["uav_store_mask"] = program(0, guarded_store, [(*position[:-1], 3)], [(*target[:5], 1, 0)], enabled=0x302,
                                             user=SAMPLER_PIXEL_USER, used=[[0x303, 0, 0, 0, 0x10908]], bindings=[[6, 1, 0, 0]])
+        for name, mode, narrow in TEXTURE_MINS:
+            shaders[name] = texture_min_program(mode, wave32=narrow)
         shaders["raw_table"] = pixel()
         # All helper and covered lanes read the same dword. Restore coverage
         # before taking the first lane and exporting its value.
@@ -1425,17 +1609,33 @@ def programs(packed=False):
         shaders["guarded_first_lane"] = guarded_first_lane_program()
         shaders["signed_minmax"] = signed_minmax_program()
         shaders["guarded_scalar"] = guarded_scalar_program()
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"forward_mask_{int(narrow)}_{int(empty)}"] = forward_mask_program(narrow, empty)
+                for kind, expand in (("lane", False), ("quad", True)):
+                    shaders[f"mask_join_{kind}_{int(narrow)}_{int(empty)}"] = forward_mask_program(narrow, empty, restore_local=False, expand=expand)
+                shaders[f"uniform_chain_{int(narrow)}_{int(empty)}"] = uniform_chain_program(narrow, empty)
+                shaders[f"uniform_chain_nested_{int(narrow)}_{int(empty)}"] = uniform_chain_program(narrow, empty, nested=True)
         shaders["guarded_branch"] = guarded_branch_program()
         shaders["guarded_branch_skip"] = guarded_branch_program(taken=False)
         shaders["guarded_cmpk"] = guarded_branch_program(immediate=True)
         shaders["guarded_cmpk_skip"] = guarded_branch_program(taken=False, immediate=True)
+        shaders["guarded_join"] = guarded_branch_program(common_restore=True)
+        shaders["guarded_join_skip"] = guarded_branch_program(taken=False, common_restore=True)
+        for name, narrow, empty, skipped, widen, late in SHARED_RESTORES:
+            shaders[name] = shared_restore_program(narrow, empty, skipped, widen, late)
         for name, taken, narrow, empty in GUARDED_VCCS:
             shaders[name] = guarded_vcc_program(taken, narrow, empty)
+        for name, first, second, op, narrow, empty, firstlane in COMBINED_VCCS:
+            shaders[name] = combined_vcc_program(first, second, op, narrow, empty, firstlane=firstlane)
+        for name, lane, narrow, empty in GUARDED_QUADS:
+            shaders[name] = guarded_quad_program(lane, narrow, empty)
         for name, condition, invert, narrow, empty in MASK_SELECTIONS:
             shaders[name] = selected_mask_program(condition, invert, narrow, empty)
         for narrow in (False, True):
             for empty in (False, True):
                 shaders[f"unskipped_mask_{int(narrow)}_{int(empty)}"] = unskipped_nested_program(narrow, empty)
+                shaders[f"unskipped_mask_mixed_{int(narrow)}_{int(empty)}"] = unskipped_nested_program(narrow, empty, skip_else=True)
         for name, save, complement, empty in NESTED_GUARDS:
             shaders[name] = nested_guard_program(save, complement, empty, wave32=name.endswith("32"), shared_restore=name.endswith("shared"))
         shaders["covered_subset_kill"] = uniform_subset_kill_program(expand=False)
@@ -1532,6 +1732,50 @@ def draw(args, layout):
             unsigned = trial / (name + ".dxil")
             subprocess.run([args.emitter, source, "--dxil-out", unsigned], check=True)
             subprocess.run([args.dxv, unsigned, "-o", trial / (name + ".cso")], check=True)
+            if name.startswith("uav_atomic_"):
+                reference = trial / (name + "_reference.hlsl")
+                condition = ("true" if "_full_" in name else "(uint(p.x)&1)!=0" if "_mask_" in name or "_primitive_" in name
+                             else "(uint(p.x)&5)==5" if "_bounded_" in name else "false")
+                reference.write_text("RWTexture2D<uint> image:register(u0,space1);"
+                                     "uint main(float4 p:SV_Position):SV_Target {"
+                                     f"if({condition}){{uint old;InterlockedMin(image[uint2(p.xy)],uint(p.x)+9,old);}}"
+                                     "return asuint(p.x);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("shared_restore_", "guarded_join")):
+                reference = trial / (name + "_reference.hlsl")
+                selection = "(x&4)" if name.startswith(("shared_restore_wide_", "guarded_join")) else "(x&4)&&!(x&1)"
+                empty = name.endswith("_1") or name == "guarded_join_skip"
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target { uint x=uint(p.x);"
+                                     + ("uint value=11;" if empty else f"uint value=({selection})?23:11;")
+                                     + "return value.xxxx; }")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("forward_mask_", "uniform_chain_", "mask_join_")):
+                reference = trial / (name + "_reference.hlsl")
+                empty = name.endswith("_1")
+                uniform = name.startswith("uniform_chain_")
+                selection = "(x&4)&&(x&1)" if name.startswith("uniform_chain_nested_") else "(x&4)"
+                joined = name.startswith("mask_join_")
+                if joined:
+                    selection = "(x&4)" if name.startswith("mask_join_quad_") else "(x&4)&&!(x&1)"
+                reference.write_text(("cbuffer Input:register(b500){uint flag;}" if uniform else "")
+                                     + "uint4 main(float4 p:SV_Position):SV_Target { uint x=uint(p.x);"
+                                     + ("uint value=11;" if empty else f"uint value=({selection})?24:11;" if joined
+                                        else f"uint value=({selection})&&flag?23:11;" if uniform
+                                        else "uint value=(x&4)?((x&1)?12:24):11;")
+                                     + "return value.xxxx; }")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            quad_cases = {name: (lane, empty) for name, lane, _, empty in GUARDED_QUADS}
+            combined_cases = {name: (first, second, op, empty, firstlane)
+                              for name, first, second, op, _, empty, firstlane in COMBINED_VCCS}
+            if name in quad_cases or name in combined_cases:
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(guarded_quad_reference(*quad_cases[name]) if name in quad_cases
+                                     else combined_vcc_reference(*combined_cases[name]))
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
             if name.startswith("heap_texel_vertex"):
                 reference = trial / (name + "_reference.hlsl")
                 reference.write_text(vertex_texel_reference(name))
@@ -1992,6 +2236,19 @@ Out main(uint id : SV_VertexID) {
                         if expected != (trial / (shader + suffix)).read_bytes():
                             raise ValueError(f"{shader}{suffix} packed raw buffer component mismatch")
                         words += len(expected) // 4
+                for name, mode, _ in TEXTURE_MINS:
+                    for shader in (name, name + "_reference"):
+                        data = (trial / (shader + suffix)).read_bytes()
+                        for y in range(16):
+                            for x in range(16):
+                                covered = not clipped or 3 <= x < 11 and 3 <= y < 11
+                                selected = mode == "full" or mode in ("mask", "primitive") and x % 2 or mode == "bounded" and x & 5 == 5
+                                red = struct.unpack_from("<I", data, (y * 16 + x) * 16)[0]
+                                texel = struct.unpack_from("<I", data, 4096 + y * 256 + x * 4)[0]
+                                expected_red = struct.unpack("<I", struct.pack("<f", x + .5))[0] if covered else 17
+                                if red != expected_red or texel != (min(x + 9, 17) if covered and selected else 17):
+                                    raise ValueError(f"{shader}{suffix} ({x},{y}) color or atomic texel mismatch: {red}, {texel}")
+                        words += 512
                 for name in ("uav_store", "uav_store_mask", "uav_store_nsa"):
                     data = (trial / (name + suffix)).read_bytes()
                     color, stored = data[:4096], data[4096:]
@@ -2041,6 +2298,59 @@ Out main(uint id : SV_VertexID) {
                         if pixels != reference:
                             raise ValueError(f"{name}{suffix} immediate comparison differs from DXC")
                     words += 4 * len(pixels)
+                shared = [(name, empty, widen) for name, _, empty, _, widen, _ in SHARED_RESTORES]
+                shared += [("guarded_join", False, True), ("guarded_join_skip", True, True)]
+                for name, empty, widen in shared:
+                    expected = [((23 if not empty and x & 4 and (widen or not x & 1) else 11,) * 4
+                                 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                                for y in range(16) for x in range(16)]
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        mismatch = next((i for i, values in enumerate(zip(pixels, expected, reference))
+                                         if values[0] != values[1] or values[0] != values[2]), 0)
+                        raise ValueError(f"{name}{suffix} shared restore mismatch at pixel {mismatch}: "
+                                         f"direct={pixels[mismatch]}, expected={expected[mismatch]}, reference={reference[mismatch]}")
+                    words += 4 * len(pixels)
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"forward_mask_{int(narrow)}_{int(empty)}"
+                        expected = [((11 if empty or not x & 4 else 12 if x & 1 else 24,) * 4
+                                     if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                                    for y in range(16) for x in range(16)]
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} lost vector definitions at the local EXEC restore")
+                        words += 4 * len(pixels)
+                        name = f"uniform_chain_{int(narrow)}_{int(empty)}"
+                        expected = [((23 if not empty and not clipped and x & 4 else 11,) * 4
+                                     if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                                    for y in range(16) for x in range(16)]
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} lost the uniform numeric dependency")
+                        words += 4 * len(pixels)
+                        name = f"uniform_chain_nested_{int(narrow)}_{int(empty)}"
+                        expected = [((23 if not empty and not clipped and x & 4 and x & 1 else 11,) * 4
+                                     if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                                    for y in range(16) for x in range(16)]
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} lost uniformity in the nested EXEC subset")
+                        words += 4 * len(pixels)
+                        for kind in ("lane", "quad"):
+                            name = f"mask_join_{kind}_{int(narrow)}_{int(empty)}"
+                            expected = [((24 if not empty and x & 4 and (kind == "quad" or not x & 1) else 11,) * 4
+                                         if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                                        for y in range(16) for x in range(16)]
+                            pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                            reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                            if pixels != expected or pixels != reference:
+                                raise ValueError(f"{name}{suffix} lost its changed mask at the shared join")
+                            words += 4 * len(pixels)
                 pixels = list(struct.iter_unpack("<4I", (trial / ("signed_minmax" + suffix)).read_bytes()))
                 expected_signed = [tuple(v & 0xffffffff for v in (min(x - 8, -2), max(x - 8, -2), x - 8, x - 8))
                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
@@ -2056,6 +2366,26 @@ Out main(uint id : SV_VertexID) {
                     reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
                     if pixels != expected or pixels != reference:
                         raise ValueError(f"{name}{suffix} guarded VCC differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name, lane, _, empty in GUARDED_QUADS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [((0 if lane < 2 else (x & ~1) + (lane & 1) + 1,) * 4
+                                 if x & 4 and y & 1 and not empty else (11,) * 4)
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} guarded quad source mismatch")
+                    words += 4 * len(pixels)
+                for name, first, second, op, _, empty, firstlane in COMBINED_VCCS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    combined_value = combined_vcc_result(first, second, op, clipped, firstlane)
+                    expected = [(combined_value if x & 4 and not empty else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} combined uniform predicate mismatch")
                     words += 4 * len(pixels)
                 for name, condition, invert, _, empty in MASK_SELECTIONS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
@@ -2076,6 +2406,12 @@ Out main(uint id : SV_VertexID) {
                         reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
                         if pixels != expected or pixels != reference:
                             raise ValueError(f"{name}{suffix} unskipped nested mask differs from CPU or DXC")
+                        words += 4 * len(pixels)
+                        name = f"unskipped_mask_mixed_{int(narrow)}_{int(empty)}"
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} mixed nested mask differs from CPU or DXC")
                         words += 4 * len(pixels)
                 for name, _, complement, empty in NESTED_GUARDS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))

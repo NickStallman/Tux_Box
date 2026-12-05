@@ -9,6 +9,7 @@
 //! renumbered when the function is flattened into the module.
 use std::collections::HashMap;
 use tuxbox_dxil::module::{Instruction, Type, TypeId, Value};
+mod masks;
 
 /// A register as the lowering names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

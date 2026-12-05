@@ -1,0 +1,81 @@
+use super::*;
+use tuxbox_dxil::module::{Constant, Module, Type, TypeId};
+
+fn fixture() -> (Body, TypeId, TypeId, Value, Value) {
+    let mut module = Module::new();
+    let word = module.ty(Type::Int(32));
+    let flag = module.ty(Type::Int(1));
+    let zero = Value::Constant(module.constant(Constant::Int(word, 0)));
+    let no = Value::Constant(module.constant(Constant::Int(flag, 0)));
+    let one = Value::Constant(module.constant(Constant::Int(word, 1)));
+    let mut body = Body::new(1, word, zero);
+    body.seal(0);
+    (body, word, flag, no, one)
+}
+
+#[test]
+fn scalar_uniformity_can_follow_nested_exec_tests_in_ssa() {
+    let (mut body, word, flag, no, one) = fixture();
+    let parent = Value::Argument(0);
+    let low = body.push(0, Instruction::Binary(BinOp::And, parent, one), Some(word));
+    let active = body.push(0, Instruction::Compare(Predicate::Ne, low, body.zero), Some(flag));
+    let selected = body.push(0, Instruction::Binary(BinOp::And, active, Value::Argument(1)), Some(flag));
+    let child = body.push(0, Instruction::Cast(Cast::ZExt, selected, word), Some(word));
+    assert!(body.mask_contains(parent, child, no));
+    assert!(!body.mask_contains(child, parent, no));
+    let complement = body.push(0, Instruction::Binary(BinOp::Xor, child, one), Some(word));
+    assert!(!body.mask_contains(parent, complement, no));
+}
+
+#[test]
+fn all_phi_and_union_inputs_must_stay_within_the_parent() {
+    let (mut body, word, _, no, _) = fixture();
+    let parent = Value::Argument(0);
+    let child = body.push(0, Instruction::Binary(BinOp::And, parent, Value::Argument(1)), Some(word));
+    for op in [BinOp::Or, BinOp::Xor] {
+        let bounded = body.push(0, Instruction::Binary(op, child, parent), Some(word));
+        let wider = body.push(0, Instruction::Binary(op, child, Value::Argument(2)), Some(word));
+        assert!(body.mask_contains(parent, bounded, no));
+        assert!(!body.mask_contains(parent, wider, no));
+    }
+    let (left, right, join) = (body.add_block(), body.add_block(), body.add_block());
+    body.add_edge(0, left);
+    body.add_edge(0, right);
+    body.add_edge(left, join);
+    body.add_edge(right, join);
+    for block in [left, right, join] {
+        body.seal(block);
+    }
+    for incoming in [parent, Value::Argument(2)] {
+        let phi = body.merge_value(join, word, [(left, child), (right, incoming)]);
+        assert_eq!(body.mask_contains(parent, phi, no), incoming == parent);
+    }
+    let incomplete = body.push(join, Instruction::Phi(word, Vec::new()), Some(word));
+    assert!(!body.mask_contains(parent, incomplete, no));
+}
+
+#[test]
+fn a_select_is_bounded_when_its_false_arm_is_empty() {
+    let (mut body, word, flag, no, _) = fixture();
+    let parent = Value::Argument(0);
+    let active = body.push(0, Instruction::Compare(Predicate::Ne, parent, body.zero), Some(flag));
+    let bounded = body.push(0, Instruction::Select(active, Value::Argument(1), body.zero), Some(word));
+    assert!(body.mask_contains(parent, bounded, no));
+    let wider = body.push(0, Instruction::Select(active, body.zero, Value::Argument(1)), Some(word));
+    assert!(!body.mask_contains(parent, wider, no));
+}
+
+#[test]
+fn a_previous_iteration_mask_is_not_the_current_iteration_parent() {
+    let (mut body, word, _, no, _) = fixture();
+    let header = body.add_block();
+    let latch = body.add_block();
+    body.add_edge(0, header);
+    body.add_edge(header, latch);
+    body.add_edge(latch, header);
+    let parent = body.merge_value(header, word, [(0, Value::Argument(0)), (latch, Value::Argument(1))]);
+    let child = body.merge_value(header, word, [(0, body.zero), (latch, parent)]);
+    body.seal(header);
+    body.seal(latch);
+    assert!(!body.mask_contains(parent, child, no));
+}

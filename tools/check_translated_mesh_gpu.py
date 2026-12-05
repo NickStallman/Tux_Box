@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from examples.lanes.raster_fixture import container, image, signature, pack
+from examples.lanes.raster_fixture import container, image, signature, pack, MESH_HEAP_READ_CODE
 from tools.frosty_gpu_guest import run_gpu_guest
 
 SRC = ROOT / "tools/reference/mesh"
@@ -25,6 +25,7 @@ DIRECT_CASES = (
     *(f"plain-{count}" for count in COUNTS), "bad-index", "wide-128", "widest-128",
     "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67",
     "bound-first-3", "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67", "scalar-first-3", "scalar-first-67", "scalar-branch-first-67",
+    "heap-3", "heap-empty-3",
 )
 SOURCE_CASES = (*DIRECT_CASES, *(f"swizzle-{count}" for count in COUNTS), "half-3", "half-67", "half-128",
                 "loop-3", "loop-67", "loop-128", "lds-128", "own-3")
@@ -325,7 +326,7 @@ def assemble(llvm, src):
     return words
 
 
-def shader(words, shared_bytes=0, wide=0, bound=False, clip_attributes=False):
+def shader(words, shared_bytes=0, wide=0, bound=False, clip_attributes=False, *, rooted=True, heap=False):
     elements = [("SV_Position", 0, 1, 3, 0, 15, 0)]
     elements += [("TEXCOORD", n, 0, 3, n + 1, 7, 0) for n in range(wide)]
     if clip_attributes:
@@ -344,9 +345,15 @@ def shader(words, shared_bytes=0, wide=0, bound=False, clip_attributes=False):
         resources = pack([2, 16, 4, 3, 9, 9, 2, 1, 33, 33])
     else:
         root, user, used, resources = pack([1, 0, 24, 0, 24, 0]), (), (), pack([0])
-    return container(0xd0065, image(7, words, user, used), [
-        (b"OSGN", signature(elements)), (b"PSV0", pack([48]) + info + resources), (b"RTS0", root),
-    ])
+    if heap:
+        root = pack([1, 1, 24, 0, 0, 0x400, 4, 5, 36, 0, 0])
+        user = [[5, 0, 1, 0, 0]]
+    parts = [(b"OSGN", signature(elements)), (b"PSV0", pack([48]) + info + resources)]
+    if heap:
+        parts.append((b"SFI0", struct.pack("<Q", 1 << 25)))
+    if rooted:
+        parts.append((b"RTS0", root))
+    return container(0xd0065, image(7, words, user, used), parts)
 
 
 def varying_pixel(count):
@@ -374,7 +381,7 @@ def main():
     if a.work.exists() or a.output.exists():
         parser.error("fresh work and output required")
     a.work.mkdir(parents=True)
-    hashes = {}
+    hashes, declared_hashes = {}, {}
     with TemporaryDirectory(dir=a.work) as tmp:
         trial = Path(tmp)
         for case in SOURCE_CASES:
@@ -419,15 +426,20 @@ def main():
                         f"s_cbranch_{sense} -3\ns_cmp_eq_u32 s36, 3\ns_cselect_b32 s37, 0, 2.0\n"
                         "v_add_f32 v21, s37, v21\n")
                 assembly = assembly.replace("s_cmp_eq_u32 s20, 0", loop + "s_cmp_eq_u32 s20, 0")
-            source.write_bytes(shader(assemble(a.llvm_mc, assembly), 512 if lds else 0, wide, bound, clip_attributes))
+            words = assemble(a.llvm_mc, assembly)
+            heap = case.startswith("heap-")
+            if heap:
+                words = MESH_HEAP_READ_CODE
+            source.write_bytes(shader(words, 512 if lds else 0, wide, bound, clip_attributes, heap=heap))
             hlsl = trial / (case + ".hlsl")
             profile = trial / (case + ".profile")
             dxil = trial / (case + ".cso")
             subprocess.run([a.emitter, source, "--hlsl-out", hlsl, "--profile-out", profile],
                            check=True, timeout=30)
-            if profile.read_text() != "ms_6_5":
+            target = "ms_6_6" if heap else "ms_6_5"
+            if profile.read_text() != target:
                 raise ValueError("unexpected mesh profile")
-            subprocess.run([a.dxc, "-T", "ms_6_5", "-E", "main", "-O3", "-Fo", dxil, hlsl],
+            subprocess.run([a.dxc, "-T", target, "-E", "main", "-O3", "-Fo", dxil, hlsl],
                            check=True, timeout=30)
             subprocess.run([a.dxv, dxil], check=True, timeout=30)
             hashes[case] = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -438,6 +450,16 @@ def main():
                                check=True, timeout=30)
                 if profile.read_text() != "ms_6_6":
                     raise ValueError("unexpected direct mesh profile")
+                if bound or heap:
+                    # The HLSL reference uses the supplied root. Draw the direct
+                    # result compiled solely from the shader's binding metadata.
+                    declared = trial / (case + ".declared.dxbc")
+                    declared.write_bytes(shader(words, wide=wide, bound=bound, rooted=False, heap=heap))
+                    rooted_dxil = unsigned.read_bytes()
+                    subprocess.run([a.emitter, declared, "--dxil-out", unsigned], check=True, timeout=30)
+                    if unsigned.read_bytes() != rooted_dxil:
+                        raise ValueError("declared mesh interface differs from verified root: " + case)
+                    declared_hashes[case] = hashlib.sha256(declared.read_bytes()).hexdigest()
                 subprocess.run([a.dxv, unsigned, "-o", signed], check=True, timeout=30)
         ps = trial / "pixel.hlsl"
         ps.write_text("RWByteAddressBuffer outputColor:register(u0); "
@@ -462,7 +484,7 @@ def main():
     passed = validate(status, fields, a.adapter.lower())
     report = dict(passed=passed, scope="Synthetic console NGG translated to desktop D3D12 mesh shader",
                   adapter=a.adapter.lower(), cases=len(CASES)*2, compared_words=len(CASES)*128,
-                  receipts=fields, source_sha256=hashes, guest_exit=status)
+                  receipts=fields, source_sha256=hashes, declared_source_sha256=declared_hashes, guest_exit=status)
     with a.output.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")

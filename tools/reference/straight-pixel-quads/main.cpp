@@ -89,7 +89,8 @@ struct SampleTexture {
 
     void bind(ID3D12Device* device, ID3D12GraphicsCommandList* list, bool indexed, bool sampler_heap, bool clipped,
               const std::string& shader) {
-        const bool store = (shader.rfind("uav_store", 0) == 0);
+        const bool atomic = shader.rfind("uav_atomic_", 0) == 0;
+        const bool store = shader.rfind("uav_store", 0) == 0 || atomic;
         const bool uav = store || shader == "uav_texel";
         const bool comparison = shader == "sample_compare_zero";
         const bool array = shader.rfind("sample_array", 0) == 0;
@@ -100,7 +101,7 @@ struct SampleTexture {
         const auto state = comparison ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
         auto flags = comparison ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         if (uav) flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        const auto format = store ? DXGI_FORMAT_R32G32B32A32_FLOAT : comparison ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+        const auto format = atomic ? DXGI_FORMAT_R32_UINT : store ? DXGI_FORMAT_R32G32B32A32_FLOAT : comparison ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_FLOAT;
         image = target_image(device, format, flags, state, store ? side : 2, store ? side : 2, mipped ? 2 : 1, cube ? 6 : array ? 2 : 1);
         D3D12_DESCRIPTOR_HEAP_DESC heap{comparison ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
                                        cube ? 6u : array_mip ? 4u : (mipped || array ? 2u : 1u), D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -290,7 +291,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rd.Desc_1_1.NumParameters = 2;
     }
-    const bool conditional_alu = shader == "conditional_alu" || shader == "integer_flags" || shader == "mask_branch" || shader == "difference_branch" || shader.rfind("forward_join_", 0) == 0 ||
+    const bool conditional_alu = shader.rfind("uniform_chain_", 0) == 0 || shader.rfind("guarded_combine_", 0) == 0 || shader == "conditional_alu" || shader == "integer_flags" || shader == "mask_branch" || shader == "difference_branch" || shader.rfind("forward_join_", 0) == 0 ||
                                  shader == "broadcast_branch" || shader == "nested_branch" || shader == "first_uniform" || shader == "first_bytes" || shader == "first_half_median" || shader == "shift_min" || shader == "uniform_accumulate" || shader == "uniform_join" || shader == "same_vcc_arm" ||
                                  shader == "early_return" || shader == "joined_export" || shader == "kill_branch" || shader == "kill_at_join" || shader == "uniform_loop" || shader == "uniform_subset_kill" || shader == "covered_subset_kill" || shader == "survivor_branch" ||
                                  shader == "survivor_first" || shader == "survivor_first_alu";
@@ -308,7 +309,8 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     const bool sampled = shader.rfind("sample_", 0) == 0;
     D3D12_STATIC_SAMPLER_DESC sampler{};
     D3D12_DESCRIPTOR_RANGE1 range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 1, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
-    const bool storage_texture = shader == "uav_texel" || (shader.rfind("uav_store", 0) == 0);
+    const bool texture_update = shader.rfind("uav_store", 0) == 0 || shader.rfind("uav_atomic_", 0) == 0;
+    const bool storage_texture = shader == "uav_texel" || texture_update;
     if (storage_texture) {
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -599,7 +601,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         return;
     }
     std::vector<ComPtr<ID3D12Resource>> images;
-    const UINT readbacks = targets + UINT((shader.rfind("uav_store", 0) == 0));
+    const UINT readbacks = targets + UINT(texture_update);
     auto readback = buffer(device, bytes * readbacks, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, targets, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     ComPtr<ID3D12DescriptorHeap> rtv;
@@ -630,7 +632,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         list->IASetVertexBuffers(0, 1, &view);
     }
     list->DrawInstanced(3, 1, 0, 0);
-    if ((shader.rfind("uav_store", 0) == 0)) images.push_back(texture.image);
+    if (texture_update) images.push_back(texture.image);
     for (UINT i = 0; i < readbacks; ++i) {
         const auto state = i == targets ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
         transition(list.Get(), images[i].Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -662,7 +664,7 @@ int main() {
         const auto full_and_clipped = [&](const char* shader) {
             draw(ctx, shader, false);
             draw(ctx, shader, true);
-            if (std::string(shader).rfind("heap_texel_vertex", 0) == 0 || std::string(shader).rfind("counted_", 0) == 0 || std::string(shader).rfind("sample_counted_", 0) == 0 || std::string(shader).rfind("mask_select_", 0) == 0 ||
+            if (std::string(shader).rfind("uav_atomic_", 0) == 0 || std::string(shader).rfind("guarded_quad_", 0) == 0 || std::string(shader).rfind("guarded_combine_", 0) == 0 || std::string(shader).rfind("heap_texel_vertex", 0) == 0 || std::string(shader).rfind("counted_", 0) == 0 || std::string(shader).rfind("sample_counted_", 0) == 0 || std::string(shader).rfind("mask_select_", 0) == 0 ||
                 std::string(shader).rfind("unskipped_mask_", 0) == 0 || std::string(shader).rfind("guarded_vcc_", 0) == 0 || std::string(shader).rfind("guarded_cmpk", 0) == 0 || std::string(shader).rfind("sample_heap_sampler_nested", 0) == 0 || std::string(shader).rfind("sample_nested_lod", 0) == 0) {
                 const auto reference = std::string(shader) + "_reference";
                 draw(ctx, reference, false);
@@ -672,6 +674,20 @@ int main() {
         for (const char* shader : {"copy", "inplace", "half_delta", "half_rtz", "half_consumers", "smooth", "flat", "half", "position"}) {
             if (GetFileAttributesA((std::string(shader) + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
                 full_and_clipped(shader);
+        }
+        for (const char* narrow : {"0", "1"}) for (const char* empty : {"0", "1"}) {
+            for (const char* lane : {"0", "1", "2", "3"}) {
+                const auto name = std::string("guarded_quad_") + lane + "_" + narrow + "_" + empty;
+                if (GetFileAttributesA((name + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
+                    full_and_clipped(name.c_str());
+            }
+            for (const char* op : {"and", "or", "xor", "andn", "select"})
+                for (const char* first : {"0", "1"}) for (const char* second : {"0", "1"})
+                    for (const char* lane : {"0", "1"}) {
+                        const auto name = std::string("guarded_combine_") + op + "_" + first + "_" + second + "_" + narrow + "_" + empty + "_" + lane;
+                        if (GetFileAttributesA((name + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
+                            full_and_clipped(name.c_str());
+                    }
         }
         for (const char* shader : {"heap_texel_vertex", "heap_texel_vertex_mip", "heap_texel_vertex_sparse", "heap_texel_vertex_sparse_mip", "heap_texel_vertex_guarded", "heap_texel_vertex_guarded_nested", "heap_texel_vertex_guarded_deferred", "heap_texel_vertex_guarded_nested_deferred", "heap_texel_vertex_shared", "heap_texel_vertex_guarded_flat"}) {
             if (GetFileAttributesA((std::string(shader) + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -734,6 +750,10 @@ int main() {
                 full_and_clipped(shader);
         }
         if (GetFileAttributesA("raw_table.cso") != INVALID_FILE_ATTRIBUTES) {
+            for (const char* mode : {"full", "mask", "empty", "bounded", "primitive"}) for (const char* narrow : {"0", "1"}) {
+                const auto name = std::string("uav_atomic_") + mode + "_" + narrow;
+                full_and_clipped(name.c_str());
+            }
             for (const char* shader : {"bytes_and_product", "packed_byte", "word_coords", "scaled_words", "snorm_position", "unorm_position", "mask_raw_position", "first_vertex", "arms_vertex", "select_vertex", "mask_logic_vertex", "xor_vertex", "complement_vertex", "unskipped_vertex", "uniform_compare_vertex", "reciprocal_vertex", "offset_vertex", "arm_scalar_vertex", "raw_position", "rooted_raw_position", "heap_raw_vertex", "heap_float_vertex", "heap_uint_vertex", "raw_rgb10a2", "raw_rgb10a2_reference", "raw_snorm16", "raw_snorm16_reference", "raw_unorm16", "raw_unorm16_reference", "raw_unorm8", "raw_unorm8_reference", "raw_rgba8", "raw_rgba16", "raw_table", "raw_count", "guarded_raw", "guarded_scalar_raw", "guarded_scalar_struct", "first_buffer", "uav_texel", "uav_store", "uav_store_mask", "uav_store_nsa", "mask_cascade", "mask_cascade_vcc", "nested_lane_masks", "uniform_accumulate", "uniform_join", "same_vcc_arm", "masked_compare_alu", "xor_pixel", "bit_count", "shift_min", "table_constants", "atomic_mask", "store_one_vertex", "store_empty_vertex", "scalar_cbv", "masked_cbv", "masked_cbv_empty", "masked_cbv_arms", "masked_cbv_kill", "masked_cbv_kill_empty", "masked_cbv_kill_twice", "indexed_cbv", "interleaved", "interleaved_reference", "facing", "fetched", "merged_fetched"}) {
                 full_and_clipped(shader);
             }
@@ -809,11 +829,39 @@ int main() {
             full_and_clipped("counted_cbv_plain");
             full_and_clipped("guarded_first_lane");
             full_and_clipped("guarded_scalar");
+            for (const char* narrow : {"0", "1"})
+                for (const char* empty : {"0", "1"}) {
+                    const auto name = std::string("forward_mask_") + narrow + "_" + empty;
+                    full_and_clipped(name.c_str());
+                    full_and_clipped((name + "_reference").c_str());
+                    const auto chain = std::string("uniform_chain_") + narrow + "_" + empty;
+                    full_and_clipped(chain.c_str());
+                    full_and_clipped((chain + "_reference").c_str());
+                    const auto nested = std::string("uniform_chain_nested_") + narrow + "_" + empty;
+                    full_and_clipped(nested.c_str());
+                    full_and_clipped((nested + "_reference").c_str());
+                    for (const char* kind : {"lane", "quad"}) {
+                        const auto join = std::string("mask_join_") + kind + "_" + narrow + "_" + empty;
+                        full_and_clipped(join.c_str());
+                        full_and_clipped((join + "_reference").c_str());
+                    }
+                }
             full_and_clipped("signed_minmax");
             full_and_clipped("guarded_branch");
             full_and_clipped("guarded_branch_skip");
             full_and_clipped("guarded_cmpk");
             full_and_clipped("guarded_cmpk_skip");
+            for (const char* shader : {"guarded_join", "guarded_join_skip"}) {
+                full_and_clipped(shader);
+                full_and_clipped((std::string(shader) + "_reference").c_str());
+            }
+            for (const char* kind : {"skip", "plain", "wide", "late"})
+                for (const char* narrow : {"0", "1"})
+                    for (const char* empty : {"0", "1"}) {
+                        const auto name = std::string("shared_restore_") + kind + "_" + narrow + "_" + empty;
+                        full_and_clipped(name.c_str());
+                        full_and_clipped((name + "_reference").c_str());
+                    }
             for (const char* taken : {"0", "1"})
                 for (const char* narrow : {"0", "1"})
                     for (const char* empty : {"0", "1"})
@@ -825,7 +873,10 @@ int main() {
                             full_and_clipped((std::string("mask_select_") + condition + "_" + invert + "_" + narrow + "_" + empty).c_str());
             for (const char* narrow : {"0", "1"})
                 for (const char* empty : {"0", "1"})
-                    full_and_clipped((std::string("unskipped_mask_") + narrow + "_" + empty).c_str());
+                    {
+                        full_and_clipped((std::string("unskipped_mask_") + narrow + "_" + empty).c_str());
+                        full_and_clipped((std::string("unskipped_mask_mixed_") + narrow + "_" + empty).c_str());
+                    }
             for (const char* shader : {"nested_guard_cmpx", "nested_guard_save", "nested_guard_cmpx_else",
                                       "nested_guard_save_else", "nested_guard_empty", "nested_guard_save_empty",
                                       "nested_guard_cmpx32", "nested_guard_save_else32", "nested_guard_shared"})

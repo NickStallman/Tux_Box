@@ -2,6 +2,7 @@
 //! Each saved mask carries this invocation’s bit. Its SGPRs cannot be read as ordinary integers.
 use super::*;
 
+mod definitions;
 mod guarded_kill;
 pub(super) mod loops;
 pub(super) use guarded_kill::GuardedKill;
@@ -120,11 +121,12 @@ impl Mask {
 pub(super) struct QuadExec {
     narrow: bool,
     killed: bool,
+    coverage: Value,
     exec: Mask,
     vcc: Option<Mask>,
     // An immediate scalar-only transition can reuse vector definitions from before CMPX.
     survivor_restore: Option<(usize, Mask)>,
-    vcc_branches: bool,
+    uniform_masks: bool,
     // Register version, lanes receiving the write, and the unmasked scalar.
     broadcasts: BTreeMap<u8, (Value, Mask, Value)>,
     // Mask SSA value -> (EXEC used by its comparison, unmasked predicate).
@@ -132,11 +134,13 @@ pub(super) struct QuadExec {
     saved: BTreeMap<u8, (u8, Mask)>,
     // Definitions valid in every lane before predicated writes began.
     all_lanes: BTreeMap<Reg, Defined>,
+    definitions: definitions::Snapshots,
 }
 
 /// Every destination in a predicated arm retains its previous bits outside
 /// that arm. An optional complementary arm covers the rest of the entry mask.
 pub(super) struct Predicated {
+    pub start: usize,
     pub target: usize,
     pub skip: Option<super::resource_region::Skip>,
     pub alternate: Option<(usize, Option<super::resource_region::Skip>)>,
@@ -158,7 +162,8 @@ impl QuadExec {
         let ex = l.em.ex;
         if ex.stage != Stage::Pixel
             || !l.em.insns.iter().any(|i| {
-                matches!(i.mnemonic.as_str(), "s_wqm_b32" | "s_wqm_b64" | "image_store")
+                matches!(i.mnemonic.as_str(), "s_wqm_b32" | "s_wqm_b64")
+                    || resources::image_update(i)
                     || i.src.contains(&Opnd::ExecLo)
                     || i.mnemonic.starts_with("s_cbranch_vcc")
                     || i.aux.imm < 0 && matches!(i.mnemonic.as_str(), "s_cbranch_scc0" | "s_cbranch_scc1")
@@ -181,14 +186,20 @@ impl QuadExec {
         Some(Self {
             narrow: crate::meta::pixel_wave32(&ex.fssm),
             killed: false,
+            coverage,
             exec: Mask { lanes: Lanes::Coverage, bit: coverage, uniform: Some(l.dx.i32(1)) },
             vcc: None,
             survivor_restore: None,
-            vcc_branches: l.em.insns.iter().any(|i| i.mnemonic.starts_with("s_cbranch_vcc")),
+            uniform_masks: l
+                .em
+                .insns
+                .iter()
+                .any(|i| i.mnemonic.starts_with("s_cbranch_vcc") || i.mnemonic == "v_readfirstlane_b32"),
             broadcasts: BTreeMap::new(),
             relative_conditions: HashMap::new(),
             saved: BTreeMap::new(),
             all_lanes: initialized.clone(),
+            definitions: HashMap::new(),
         })
     }
 
@@ -225,10 +236,12 @@ impl QuadExec {
         }
         let mut phi = |a, b| l.body.merge_value(join, l.dx.t.i32, [(taken, a), (other, b)]);
         self.survivor_restore = None;
-        if self.killed || skipped.killed {
+        self.merge_definitions(skipped);
+        let any_kills = self.killed || skipped.killed;
+        if any_kills || self.exec != skipped.exec {
             // In an arm which skipped all kills, coverage is still exactly the live
             // pixels and whole-quad mode includes precisely their helper quads.
-            let live_kind = |mask: Mask, killed| match (mask.lanes, killed) {
+            let live_kind = |mask: Mask, killed| match (mask.lanes, killed || !any_kills) {
                 (Lanes::Coverage, false) => Lanes::Survivors,
                 (Lanes::All, false) => Lanes::SurvivorQuads,
                 (kind, _) => kind,
@@ -239,7 +252,14 @@ impl QuadExec {
                 }
                 let (first, second) = (live_kind(a, self.killed), live_kind(b, skipped.killed));
                 let lanes = if first == second { first } else { Lanes::Selected };
-                Mask { lanes, bit: phi(a.bit, b.bit), uniform: a.uniform.zip(b.uniform).map(|(x, y)| phi(x, y)) }
+                let uniform = if a.uniform == b.uniform {
+                    a.uniform
+                } else if wave_uniform {
+                    a.uniform.zip(b.uniform).map(|(x, y)| phi(x, y))
+                } else {
+                    None
+                };
+                Mask { lanes, bit: phi(a.bit, b.bit), uniform }
             };
             self.exec = join(self.exec, skipped.exec);
             self.saved.retain(|reg, (width, mask)| {
@@ -253,9 +273,6 @@ impl QuadExec {
             self.vcc = self.vcc.zip(skipped.vcc).map(|(a, b)| join(a, b));
             self.killed |= skipped.killed;
         } else {
-            if self.exec != skipped.exec {
-                return Err("direct: conditional block changes the execution mask at its join".into());
-            }
             self.saved.retain(|reg, mask| skipped.saved.get(reg) == Some(mask));
             if self.vcc != skipped.vcc {
                 self.vcc = None;
@@ -272,6 +289,7 @@ impl QuadExec {
         l: &mut Lowering,
         block: usize,
         defined: &mut BTreeMap<Reg, Defined>,
+        general: bool,
     ) -> Result<Option<Predicated>, String> {
         let i = l.current;
         let [cmp, rest @ ..] = &l.em.insns[i..] else { return Ok(None) };
@@ -301,7 +319,7 @@ impl QuadExec {
                 if matches!(op.mnemonic.as_str(), "s_waitcnt" | "s_nop" | "v_nop") {
                     return false;
                 }
-                if resources::bit_atomic(op) {
+                if resources::bit_atomic(op) || op.mnemonic == "image_atomic_umin" {
                     // The memory instruction itself branches on the selected
                     // lane. An empty arm issues no atomics and changes no SGPR.
                     return false;
@@ -335,7 +353,7 @@ impl QuadExec {
             Some((index, end, skip.is_some()))
         };
         let arm = |start| {
-            if let Some(length) = super::resource_region::end(l, i + 1 + start) {
+            if let Some(length) = super::resource_region::end(l, i + 1 + start, general) {
                 let end = start + length;
                 Some((
                     end,
@@ -389,7 +407,8 @@ impl QuadExec {
             Mask { lanes: Lanes::Selected, bit: kill::compare(l, block, cmp, defined)?, uniform: None }
         };
         l.body.write(Reg::ExecLo, block, self.exec.bit);
-        let region = Predicated { target: i + 1 + target, skip, alternate, entry, incoming, defined: defined.clone() };
+        let region =
+            Predicated { start: i, target: i + 1 + target, skip, alternate, entry, incoming, defined: defined.clone() };
         Ok(Some(region))
     }
 
@@ -584,7 +603,9 @@ impl QuadExec {
 
     fn scalar_value(&self, l: &mut Lowering, block: usize, n: u8) -> Option<Value> {
         let &(version, lanes, scalar) = self.broadcasts.get(&n)?;
-        (lanes.contains(self.exec) && version == l.body.read(Reg::V(n), block)).then_some(scalar)
+        let contained =
+            lanes.contains(self.exec) || l.body.mask_contains(lanes.bit, self.exec.bit, l.dx.int(l.dx.t.i1, 0));
+        (contained && version == l.body.read(Reg::V(n), block)).then_some(scalar)
     }
 
     /// Every invocation in a whole quad read the same SRV address. The VGPR
@@ -706,6 +727,9 @@ impl QuadExec {
         let narrow_op = m.ends_with("_b32");
         let words = if narrow_op { 1 } else { 2 };
         let ([dst], src) = (ins.dst.as_slice(), ins.src.as_slice()) else { return Ok(false) };
+        if self.uniform_select(l, block, ins, initialized)? {
+            return Ok(true);
+        }
         if ins.enc == Enc::Vop1
             && ins.op == 1
             && ins.aux.sdwa.is_none()
@@ -740,15 +764,14 @@ impl QuadExec {
                 l.check_raster_operand(source, initialized)?;
             }
             let uniform_inputs = src[..2].iter().all(|op| self.uniform_source(l, block, op));
-            let relative = (uniform_inputs && self.exec.uniform.is_none() && self.vcc_branches)
-                .then(|| self.unmasked_comparison(l, block, ins))
-                .transpose()?;
+            let relative =
+                (uniform_inputs && self.uniform_masks).then(|| self.unmasked_comparison(l, block, ins)).transpose()?;
             l.instruction(l.current, block)?;
             let bit = l.body.read(l.reg(dst)?, block);
             if let Some(predicate) = relative {
                 self.relative_conditions.insert(bit, (self.exec.bit, predicate));
             }
-            let uniform = if !uniform_inputs || self.exec.uniform.is_none() || !self.vcc_branches {
+            let uniform = if !uniform_inputs || self.exec.uniform.is_none() || !self.uniform_masks {
                 None
             } else if self.exec.lanes == Lanes::All {
                 Some(bit)
@@ -900,7 +923,8 @@ impl QuadExec {
         if narrow_op && !self.narrow {
             return Err("direct: partial wave mask in a wide pixel shader".into());
         }
-        self.intersect_condition(l, block, ins, mask.bit, initialized);
+        self.remember_definitions(initialized);
+        self.combine_condition(l, block, ins, mask.bit, initialized);
         if *dst == Opnd::VccLo {
             self.vcc = Some(mask);
             l.body.write(Reg::VccLo, block, mask.bit);
@@ -964,6 +988,7 @@ impl QuadExec {
             // The channel values of an epilogue pack may be undefined in the newly enabled lanes.
             packed_sources.clear();
         }
+        self.restore_definitions(mask, initialized);
         self.exec = mask;
         l.body.write(Reg::ExecLo, block, mask.bit);
         Ok(true)

@@ -22,6 +22,40 @@ impl Frame {
     }
 }
 
+pub(super) fn push(
+    pending: &mut Vec<Frame>,
+    region: quad::Predicated,
+    next: Option<usize>,
+    shared: bool,
+) -> Result<(), String> {
+    if next.is_some_and(|next| region.target > next) {
+        return Err("direct: predicated region crosses a uniform branch target".into());
+    }
+    if pending.last().is_some_and(|parent| {
+        !shared && region.target >= parent.region.skip.map_or(parent.region.target, |skip| skip.end)
+    }) {
+        return Err("direct: nested EXEC region crosses its parent restore".into());
+    }
+    pending.push(Frame::new(region));
+    Ok(())
+}
+
+/// Close selections nested inside a scalar branch before merging that branch.
+/// Selections enclosing it remain open until the common restore is consumed.
+pub(super) fn before_uniform_join(
+    l: &mut Lowering,
+    mut block: usize,
+    state: &mut branch::State,
+    pending: &mut Vec<Frame>,
+    start: usize,
+) -> Result<usize, String> {
+    while pending.last().is_some_and(|frame| frame.region.target == l.current && frame.region.start > start) {
+        let Some((next, _)) = advance_one(l, block, state, pending)? else { break };
+        block = next;
+    }
+    Ok(block)
+}
+
 /// Enter the selected arm and merge it at its own EXECZ target. Complementary
 /// arms can independently require a whole-quad resource guard.
 pub(super) fn advance(
@@ -30,6 +64,7 @@ pub(super) fn advance(
     state: &mut branch::State,
     pending: &mut Vec<Frame>,
 ) -> Result<Option<(usize, Option<Value>)>, String> {
+    prepare_existing_guard(l, state, pending)?;
     let mut closed = false;
     loop {
         let depth = pending.len();
@@ -44,6 +79,29 @@ pub(super) fn advance(
         // Close their guards from the innermost one through the parent.
         closed = true;
     }
+}
+
+fn prepare_existing_guard(l: &Lowering, state: &branch::State, pending: &mut Vec<Frame>) -> Result<(), String> {
+    let Some(parent) = pending.last() else { return Ok(()) };
+    let ins = &l.em.insns[l.current];
+    if ins.mnemonic != "s_cbranch_execz"
+        || ins.aux.imm <= 0
+        || parent.region.alternate.is_some()
+        || parent.region.skip.is_some_and(|skip| skip.at == l.current)
+    {
+        return Ok(());
+    }
+    let q = state.quad.as_ref().expect("pixel guard");
+    if q.nonempty() {
+        return Ok(());
+    }
+    let target = branch::target(&l.em.insns, ins)?;
+    if target == parent.region.target
+        && super::mask_flow::bounded(&l.em.insns, l.current + 1, target, crate::meta::pixel_wave32(&l.em.ex.fssm))
+    {
+        pending.push(Frame::new(q.existing_guard(l.current, target, &state.defined)));
+    }
+    Ok(())
 }
 
 fn advance_one(
@@ -93,13 +151,15 @@ fn advance_one(
 }
 
 /// Offset from EXECZ to the first instruction after its arm.
-pub(super) fn end(l: &Lowering, start: usize) -> Option<usize> {
+pub(super) fn end(l: &Lowering, start: usize, general: bool) -> Option<usize> {
     let branch = l.em.insns.get(start)?;
     if branch.mnemonic != "s_cbranch_execz" || branch.aux.imm <= 0 {
         return None;
     }
     let end = branch::target(&l.em.insns, branch).ok()?;
-    fixed_body(l, start + 1, end, false).then_some(end - start)
+    (fixed_body(l, start + 1, end, false)
+        || general && super::mask_flow::bounded(&l.em.insns, start + 1, end, crate::meta::pixel_wave32(&l.em.ex.fssm)))
+    .then_some(end - start)
 }
 
 /// The nested-kill path may also build its kill predicate from scalar masks.
@@ -204,6 +264,7 @@ fn classify_body(l: &Lowering, start: usize, end: usize, kill: bool) -> Option<b
             && ins.aux.sdwa.is_none()
             && matches!(ins.dst.as_slice(), [Opnd::VccLo | Opnd::Sgpr(0..=104)])
         {
+            needs_guard |= !kill;
             continue;
         }
         if matches!(
@@ -237,7 +298,9 @@ fn classify_body(l: &Lowering, start: usize, end: usize, kill: bool) -> Option<b
         if !matches!(ins.dst.as_slice(), [Opnd::Vgpr(_)]) {
             return None;
         }
-        if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3)
+        // Quad broadcasts use the selected EXEC bit for each source and
+        // execute for the whole guarded quad, including inactive neighbors.
+        if (matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) || ins.mnemonic == "ds_swizzle_b32")
             && !ins.mnemonic.starts_with("v_interp")
             && !l.em.epilog_pack.contains_key(&at)
         {
@@ -354,7 +417,19 @@ fn unskipped_end(l: &Lowering, start: usize, limit: usize, saved: &BTreeSet<u8>)
     let restore = if switch.mnemonic == mov && switch.src == [Opnd::Sgpr(*reg)] {
         first
     } else if switch.mnemonic == andn && switch.src == [Opnd::Sgpr(*reg), Opnd::ExecLo] {
-        arm_end(first + 1)?
+        let next = code.get(first + 1)?;
+        if next.mnemonic == "s_cbranch_execz" {
+            let target = branch::target(code, next).ok()?;
+            if next.aux.imm <= 0 || target >= limit {
+                return None;
+            }
+            // The numeric first arm always runs its scalar predicates. Only
+            // the complementary arm may skip resource or scalar accesses.
+            classify_body(l, first + 2, target, false)?;
+            target
+        } else {
+            arm_end(first + 1)?
+        }
     } else {
         return None;
     };

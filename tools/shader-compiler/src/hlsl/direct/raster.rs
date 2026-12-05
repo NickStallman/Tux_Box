@@ -5,6 +5,7 @@ mod branch;
 mod geometry;
 mod half_interp;
 mod kill;
+mod mask_flow;
 mod mesh;
 pub(in crate::hlsl) use mesh::lower_mesh;
 mod mesh_loop;
@@ -14,9 +15,11 @@ mod mesh_views;
 mod quad;
 mod resource_region;
 mod resources;
+mod uniform;
 mod vertex;
 mod vertex_region;
 mod wave_select;
+use uniform::sources as uniform_alu_sources;
 
 use super::*;
 use crate::hlsl::{params::Param, sig_lookup};
@@ -74,24 +77,6 @@ fn lane_local_tail(code: &[Insn]) -> usize {
         // destination writes can ignore helpers when every later use is local.
         if code[last].enc == Enc::Mimg && code[last].mnemonic.starts_with("image_sample") { last } else { last + 1 }
     })
-}
-
-/// These operations define a whole VGPR from the listed inputs alone.
-fn uniform_alu_sources(ins: &Insn) -> Option<impl Iterator<Item = &Opnd> + Clone> {
-    if ins.aux.sdwa.is_some() || !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3) {
-        return None;
-    }
-    let count = match ins.mnemonic.as_str() {
-        "v_mov_b32" | "v_cvt_f32_f16" | "v_cvt_f32_u32" | "v_cvt_u32_f32" | "v_cvt_f32_i32" | "v_cvt_i32_f32"
-        | "v_rcp_iflag_f32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => 1,
-        "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32" | "v_min_f32" | "v_max_f32"
-        | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_and_b32" | "v_or_b32" | "v_xor_b32" | "v_add_nc_u32"
-        | "v_sub_nc_u32" | "v_fmac_f32" => 2,
-        "v_fma_f32" | "v_med3_f32" | "v_or3_b32" | "v_xor3_b32" | "v_add3_u32" => 3,
-        _ => return None,
-    };
-    let accumulator = (ins.mnemonic == "v_fmac_f32").then(|| ins.dst.first()).flatten();
-    Some(ins.src.get(..count)?.iter().chain(accumulator))
 }
 
 fn elements(sig: &[SigElement], stage: Stage, input: bool, flat: &[u32]) -> Result<Vec<Element>, String> {
@@ -288,7 +273,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
     let mut vertex_guard: Option<branch::Scope> = None;
     let mut forward = branch::Forward::default();
     let first = if em.insns.iter().any(|op| branch::conditional(op) || op.mnemonic == "s_branch")
-        || em.insns.iter().any(|op| resources::bit_atomic(op) || op.mnemonic == "image_store")
+        || em.insns.iter().any(|op| resources::bit_atomic(op) || resources::image_update(op))
         || ex.stage == Stage::Vertex && em.insns.iter().any(|op| op.mnemonic == "buffer_store_dword")
         || em.insns.iter().any(|op| op.mnemonic == "s_cbranch_execz")
             && em
@@ -310,6 +295,9 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
     let mut instructions = em.insns.iter().enumerate();
     while let Some((i, ins)) = instructions.next() {
         l.current = i;
+        if let Some(q) = &mut state.quad {
+            q.forget_partial_definitions(&state.defined);
+        }
         if nested_kill.as_ref().is_some_and(|region| region.inner == i) {
             let region = nested_kill.take().expect("guarded kill");
             let target = region.target;
@@ -319,6 +307,15 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             block = next;
             instructions.nth(target - i - 2);
             continue;
+        }
+        if !predicated.is_empty()
+            && let Some(start) = forward.join_start(i)
+        {
+            if !partials.is_empty() {
+                return Err("direct: pending interpolation crosses a uniform join".into());
+            }
+            block = resource_region::before_uniform_join(&mut l, block, &mut state, &mut predicated, start)?;
+            block = forward.enter(&mut l, block, &mut state)?;
         }
         if let Some((next, condition)) = resource_region::advance(&mut l, block, &mut state, &mut predicated)? {
             if let Some(condition) = condition {
@@ -583,23 +580,20 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 .quad
                 .as_mut()
                 .ok_or_else(|| format!("direct: unsupported {:?} EXEC region at {:#x}", ex.stage, ins.offset))?;
-            let region = q.predicated(&mut l, block, &mut state.defined)?;
+            let region = q.predicated(&mut l, block, &mut state.defined, false)?;
             let shared = region.is_none() && predicated.last().is_some_and(|frame| frame.region.alternate.is_none());
             let region = if shared {
-                q.narrow_chain(&mut l, block, &state.defined, predicated.last().expect("parent region").region.target)?
+                q.narrow_chain(
+                    &mut l,
+                    block,
+                    &mut state.defined,
+                    predicated.last().expect("parent region").region.target,
+                )?
             } else {
                 region
             };
             if let Some(region) = region {
-                if forward.next().is_some_and(|next| region.target >= next) {
-                    return Err("direct: predicated region crosses a uniform branch target".into());
-                }
-                if predicated.last().is_some_and(|parent| {
-                    !shared && region.target >= parent.region.skip.map_or(parent.region.target, |skip| skip.end)
-                }) {
-                    return Err("direct: nested EXEC region crosses its parent restore".into());
-                }
-                predicated.push(resource_region::Frame::new(region));
+                resource_region::push(&mut predicated, region, forward.next(), shared)?;
                 continue;
             }
             if partials.is_empty()
@@ -647,6 +641,12 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 input_use |= l.body.input_mask(killed, &loads);
                 bary_use |= l.body.input_mask(killed, &bary_loads);
                 instructions.nth(end - i - 1);
+                continue;
+            }
+            if partials.is_empty()
+                && let Some(region) = q.predicated(&mut l, block, &mut state.defined, true)?
+            {
+                resource_region::push(&mut predicated, region, forward.next(), false)?;
                 continue;
             }
             if let Some(next) = forward.next().filter(|&next| next <= i + 2) {
@@ -714,13 +714,20 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             block = next;
             continue;
         }
-        if ins.mnemonic == "image_store" {
-            if !state.quad.as_ref().is_some_and(quad::QuadExec::covered)
+        if resources::image_update(ins) {
+            if !state
+                .quad
+                .as_ref()
+                .is_some_and(|q| q.covered() || ins.mnemonic == "image_atomic_umin" && q.covered_mask(&mut l))
                 && !predicated.iter().any(|frame| frame.region.covered())
             {
                 return Err("direct: raster texture stores need a mask restricted to covered pixels".into());
             }
-            let (next, dependencies) = resources::texture_write(&mut l, block, ins, &state.defined)?;
+            let (next, dependencies) = if ins.mnemonic == "image_atomic_umin" {
+                resources::texture_min(&mut l, block, ins, &state.defined)?
+            } else {
+                resources::texture_write(&mut l, block, ins, &state.defined)?
+            };
             for value in dependencies {
                 input_use |= l.body.input_mask(value, &loads);
                 bary_use |= l.body.input_mask(value, &bary_loads);

@@ -2,6 +2,79 @@ use super::*;
 use crate::rootsig::RootParam;
 
 #[test]
+fn declared_mesh_interface_keeps_pipeline_root_validation_separate() {
+    let build = |user: &[[u32; 5]], used: &[[u32; 5]]| {
+        let mut program = vec![0; 0x100];
+        program[..8].copy_from_slice(b"FSSM\x01\x01\0\0");
+        for (field, count, rows) in [(0xe8, 0xf8, user), (0xf0, 0xfc, used)] {
+            let offset = (program.len() - 16) as u64;
+            program[field..field + 8].copy_from_slice(&offset.to_le_bytes());
+            program[count..count + 4].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+            program.extend(rows.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        }
+        let size = (program.len() - 16) as u32;
+        program[8..12].copy_from_slice(&size.to_le_bytes());
+        program
+    };
+    let user = [[3, 16, 1, 7, 0x100], [1, 0, 2, 9, 0x202], [0, 0, 2, 500, 0x304]];
+    let used = [[0x300, 16, 7, 64, 0x10004], [0x100, 0, 9, 1, 0x20204], [2, 0, 500, 0, 0x30404]];
+    let resources = [[5, 1, 7, 7], [4, 2, 9, 9], [2, 3, 500, 500]];
+    let program = build(&user, &used);
+    let declared = MeshLayout::declared(&program, &resources).unwrap();
+    assert!(declared.replacements.is_empty());
+    let binding = declared.tables[&(8, 64)];
+    assert_eq!((binding.parameter, binding.register, binding.space, binding.stride_words), (1, 7, 1, Some(16)));
+    assert_eq!(declared.raw[&10], (9, 2));
+    assert_eq!(declared.constants[&12], (500, 3, 2));
+    let mut root = RootSig {
+        version: 2,
+        flags: 0,
+        params: vec![
+            RootParam { visibility: 0, kind: RootParamKind::Table(Vec::new()) },
+            RootParam { visibility: 7, kind: RootParamKind::Table(Vec::new()) },
+            RootParam { visibility: 7, kind: RootParamKind::Descriptor { kind: 3, register: 9, space: 2 } },
+            RootParam { visibility: 7, kind: RootParamKind::Constants { register: 500, space: 3, num32: 2 } },
+        ],
+        num_static_samplers: 0,
+        static_samplers: Vec::new(),
+    };
+    let checked = MeshLayout::read(&program, &resources, &root).unwrap();
+    assert_eq!(checked.raw, declared.raw);
+    assert_eq!(checked.constants, declared.constants);
+    assert_eq!(checked.tables[&(8, 64)].parameter, binding.parameter);
+    assert!(checked.replacements.contains_key(&1));
+    root.params[1].visibility = 5;
+    assert!(MeshLayout::read(&program, &resources, &root).is_none());
+    root.params[1].visibility = 7;
+    root.params[3].kind = RootParamKind::Constants { register: 500, space: 3, num32: 1 };
+    assert!(MeshLayout::read(&program, &resources, &root).is_none());
+    root.params[3].kind = RootParamKind::Descriptor { kind: 3, register: 500, space: 3 };
+    assert!(MeshLayout::read(&program, &resources, &root).is_none());
+    // A compiler declaration remains available, but never makes those roots valid.
+    assert!(MeshLayout::declared(&program, &resources).is_some());
+    for count in [0, 5, u32::MAX] {
+        let mut bad = user;
+        bad[2][2] = count;
+        assert!(MeshLayout::declared(&build(&bad, &used), &resources).is_none());
+    }
+    let mut ambiguous = user.to_vec();
+    ambiguous.push([0, 0, 1, 500, 0x304]);
+    assert!(MeshLayout::declared(&build(&ambiguous, &used), &resources).is_none());
+    let mut bad = used;
+    bad[0][1] = 8; // Used resource and user-data table disagree.
+    assert!(MeshLayout::declared(&build(&user, &bad), &resources).is_none());
+    bad = used;
+    bad[1][4] = 0x20004; // Different parameters overlap the same SGPR.
+    let mut overlap = user;
+    overlap[1][4] = 0x200;
+    assert!(MeshLayout::declared(&build(&overlap, &bad), &resources).is_none());
+    // A single parameter cannot be both a table and a root descriptor.
+    bad[1][4] = 0x10004;
+    overlap[1][4] = 0x100;
+    assert!(MeshLayout::declared(&build(&overlap, &bad), &resources).is_none());
+}
+
+#[test]
 fn bounded_psv_range_requires_every_physical_binding() {
     let mut program = vec![0; 0x100];
     program[..8].copy_from_slice(b"FSSM\x01\x01\0\0");
