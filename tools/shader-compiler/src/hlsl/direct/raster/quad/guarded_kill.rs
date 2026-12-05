@@ -9,6 +9,7 @@ pub(in super::super) struct GuardedKill {
     scope: branch::Scope,
     entry: Mask,
     live: u8,
+    restore: usize,
     scratch: BTreeSet<Reg>,
 }
 
@@ -26,7 +27,7 @@ impl GuardedKill {
             return Ok(None);
         }
         let target = branch::target(code, skip)?;
-        if target + 1 >= next_branch.unwrap_or(code.len()) {
+        if target >= next_branch.unwrap_or(code.len()) {
             return Ok(None);
         }
         let q = state.quad.as_mut().expect("pixel mask");
@@ -43,22 +44,24 @@ impl GuardedKill {
             return Ok(None);
         }
         let Ok(live) = kill::survivor_register(l, inner) else { return Ok(None) };
-        let expand = &code[target];
-        let restore = &code[target + 1];
-        let ([Opnd::Sgpr(temp)], [Opnd::Sgpr(ancestor), Opnd::Sgpr(expanded)]) =
-            (expand.dst.as_slice(), restore.src.as_slice())
-        else {
+        let restore = if code[target].mnemonic == wqm { target + 1 } else { target };
+        if restore >= next_branch.unwrap_or(code.len()) {
             return Ok(None);
-        };
-        if expand.mnemonic != wqm
-            || expand.src != [Opnd::Sgpr(live)]
-            || restore.mnemonic != and
-            || restore.dst != [Opnd::ExecLo]
-            || temp != expanded
-            || ancestor == temp
-            || q.saved.get(ancestor) != Some(&(words, q.exec))
-        {
+        }
+        let apply = &code[restore];
+        let [Opnd::Sgpr(ancestor), Opnd::Sgpr(source)] = apply.src.as_slice() else { return Ok(None) };
+        if apply.mnemonic != and || apply.dst != [Opnd::ExecLo] || q.saved.get(ancestor) != Some(&(words, q.exec)) {
             return Ok(None);
+        }
+        if restore == target {
+            if *source != live || *ancestor == live {
+                return Ok(None);
+            }
+        } else {
+            let expand = &code[target];
+            if expand.src != [Opnd::Sgpr(live)] || expand.dst != [Opnd::Sgpr(*source)] || ancestor == source {
+                return Ok(None);
+            }
         }
         // Before this common restore, the guest only writes temporary masks
         // and EXEC. Neither temporary mask may supply a value after the join.
@@ -86,7 +89,7 @@ impl GuardedKill {
         state.defined.remove(&Reg::Scc);
         let active = q.quad_active(l, block);
         let (scope, inside) = branch::Scope::guard(l, block, state, inner + 1, active);
-        Ok(Some((Self { inner, target, scope, entry, live, scratch }, inside, active)))
+        Ok(Some((Self { inner, target, scope, entry, live, restore, scratch }, inside, active)))
     }
 
     pub(in super::super) fn finish(
@@ -112,7 +115,7 @@ impl GuardedKill {
         // The shared AND restores the saved ancestor intersected with
         // the remaining quads. Every vector valid on that ancestor stays
         // defined for its surviving subset, including after earlier kills.
-        q.survivor_restore = Some((self.target + 1, before));
+        q.survivor_restore = Some((self.restore, before));
         state.discard = Some(state.discard.map_or(killed, |prior| l.either(join, prior, killed)));
         Ok((branch::surviving_wave(l, join, alive), killed))
     }
@@ -185,8 +188,7 @@ impl QuadExec {
         let entry = defined.clone();
         for (i, op) in rest[..count].iter().enumerate() {
             l.current = start + 6 + i;
-            let dst = l.raster_alu(block, op, defined)?;
-            defined.insert(dst, Defined::Word);
+            l.raster_alu_initialized(block, op, defined)?;
         }
         // The complementary survivors kept their incoming VGPR words.
         branch::merge_defs(defined, &entry, &BTreeSet::new(), false);

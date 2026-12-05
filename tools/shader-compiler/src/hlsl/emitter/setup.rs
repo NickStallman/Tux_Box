@@ -3,7 +3,10 @@ use super::*;
 
 impl<'a> Emitter<'a> {
     pub(in crate::hlsl) fn one_word_vector_mask(&self) -> bool {
-        self.wave32_compare_masks
+        // In a declared wave32 pixel program, a VALU compare leaves VCC_HI
+        // available as numeric storage. Reading it is not evidence of wave64.
+        self.ex.stage == Stage::Pixel && crate::meta::pixel_wave32(&self.ex.fssm)
+            || self.wave32_compare_masks
             || self.single_wave32
             || self.resolve_wave32
             || self.packed.as_ref().is_some_and(|p| p.abi == RootAbi::RegisterWave32)

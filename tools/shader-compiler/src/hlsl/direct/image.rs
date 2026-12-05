@@ -561,12 +561,12 @@ impl Lowering<'_, '_> {
         }
         let lod = if modi == 4 { address(self, ncoord)? } else { self.fconst(0) };
         let clamp = if matches!(modi, 1 | 3 | 6) { Some(address(self, ncoord)?) } else { None };
-        // A sample that takes implicit derivatives: outside an emitted loop it
-        // samples with them (compute derivatives); inside one the HLSL takes
-        // LOD 0, or the bias as the LOD (`APPROX-LOOP-SAMPLE`).
+        // Pixel lowering preserves implicit derivatives through its proven quad
+        // control flow, including descriptor loops eliminated before emission.
+        // Other stages retain the existing loop sampling policy.
         let implicit = super::flow::implicit_sample(ins);
-        let in_loop =
-            if implicit { *self.sample_loops.get(&i).ok_or("direct: missing sample loop analysis")? } else { false };
+        let in_loop = em.ex.stage != crate::Stage::Pixel
+            && if implicit { *self.sample_loops.get(&i).ok_or("direct: missing sample loop analysis")? } else { false };
         if dim == 3 {
             // A cube is addressed by the hardware's (s, t, face) (`tb_cube_dir`).
             let direction = self.cube_direction(block, coords[0], coords[1], coords[2]);

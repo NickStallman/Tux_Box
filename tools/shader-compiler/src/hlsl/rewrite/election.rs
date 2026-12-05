@@ -188,7 +188,14 @@ pub(in crate::hlsl) fn reads_sgpr(ins: &Insn, n: u8) -> bool {
             return false;
         }
         let Opnd::Sgpr(k) = *o else { return false };
-        let width: u16 = if memory != 0 {
+        // The final MIMG operand is the four-word sampler. SRSRC may
+        // use eight words, including when NSA supplies extra address VGPRs.
+        let width: u16 = if ins.enc == Enc::Mimg
+            && i + 1 == ins.src.len()
+            && (m.starts_with("image_sample") || m.starts_with("image_gather4"))
+        {
+            4
+        } else if memory != 0 {
             memory
         } else if m.starts_with("s_") && (m.ends_with("64") || m.contains("saveexec_b64")) {
             2

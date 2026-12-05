@@ -108,6 +108,131 @@ impl Edge {
 }
 
 impl QuadExec {
+    /// A remaining-mask exit may precede the first loop trip. Quads whose
+    /// driver is empty can skip the whole region only when all later EXEC
+    /// restores are bounded by that driver on every path and iteration.
+    pub(in super::super) fn driver_guard(
+        &self,
+        l: &mut Lowering,
+        block: usize,
+        target: usize,
+    ) -> Option<(Value, Value)> {
+        let at = l.current;
+        if l.em.insns[at].mnemonic != "s_cbranch_scc0" || target <= at {
+            return None;
+        }
+        let writer = l.em.insns[..at].iter().rev().find(|ins| branch::invalidates_condition(ins))?;
+        let [Opnd::Sgpr(base)] = writer.dst.as_slice() else { return None };
+        if writer.mnemonic != if self.narrow { "s_andn2_b32" } else { "s_andn2_b64" }
+            || writer.src != [Opnd::Sgpr(*base), Opnd::ExecLo]
+        {
+            return None;
+        }
+        let words = if self.narrow { 1 } else { 2 };
+        let &(width, mask) = self.saved.get(base)?;
+        if width != words
+            || self.mask_scc != Some(mask)
+            || !super::super::mask_flow::bounded_driver(&l.em.insns, at + 1, target, self.narrow, *base)
+        {
+            return None;
+        }
+        let expanded = mask.expanded(l, block);
+        let zero = l.dx.i32(0);
+        Some((l.compare(block, Predicate::Ne, expanded.bit, zero), mask.bit))
+    }
+
+    /// Seed the CFG proof with masks whose current SSA values cannot enable
+    /// a quad outside this invocation's entry selection.
+    pub(in super::super) fn bounded_region(&self, l: &mut Lowering, block: usize, start: usize, end: usize) -> bool {
+        if super::super::mask_flow::bounded(&l.em.insns, start, end, self.narrow) {
+            return true;
+        }
+        let entry = self.exec.expanded(l, block);
+        let (zero, one) = (l.dx.i32(0), l.dx.i32(1));
+        let width = if self.narrow { 1 } else { 2 };
+        let mut aliases = Vec::new();
+        for (&base, &(words, mask)) in &self.saved {
+            if width == words && (entry.contains(mask) || l.body.mask_contains(entry.bit, mask.bit, zero, one)) {
+                aliases.extend(base..base + width);
+            }
+        }
+        if let Some(mask) = self.vcc {
+            let current = l.body.read(Reg::VccLo, block);
+            if l.body.same_value(mask.bit, current)
+                && (entry.contains(mask) || l.body.mask_contains(entry.bit, mask.bit, zero, one))
+            {
+                aliases.extend(106..106 + width);
+            }
+        }
+        super::super::mask_flow::bounded_with_aliases(&l.em.insns, start, end, self.narrow, &aliases)
+    }
+
+    /// A forward empty-EXEC edge can end before any later mask assignment.
+    /// The body itself proves that an empty quad stays empty on every path;
+    /// ordinary lowering then validates operands and tracks the later restore.
+    pub(in super::super) fn bounded_selection(
+        &mut self,
+        l: &mut Lowering,
+        block: usize,
+        defined: &mut Definitions,
+    ) -> Result<bool, String> {
+        let start = l.current;
+        let Some(skip) = l.em.insns.get(start + 1) else { return Ok(false) };
+        // A peeled loop condition selects retired lanes, subtracts them from
+        // its saved driver, then skips the entire loop when none remain.
+        // Its first body restore must bound every subsequent vector action.
+        let words = if self.narrow { 1 } else { 2 };
+        let retire = (start + 1..l.em.insns.len())
+            .find(|&at| !matches!(l.em.insns[at].mnemonic.as_str(), "s_nop" | "v_nop" | "s_waitcnt"));
+        if let Some(at) = retire {
+            let writer = &l.em.insns[at];
+            if let [Opnd::Sgpr(base)] = writer.dst.as_slice()
+                && writer.mnemonic == if self.narrow { "s_andn2_b32" } else { "s_andn2_b64" }
+                && writer.src == [Opnd::Sgpr(*base), Opnd::ExecLo]
+                && self.saved.get(base).is_some_and(|(width, _)| *width == words)
+                && let Some(exit) = l.em.insns.get(at + 1)
+                && exit.mnemonic == "s_cbranch_scc0"
+                && let Ok(end) = branch::target(&l.em.insns, exit)
+                && end > at + 1
+                && super::super::mask_flow::bounded_driver(&l.em.insns, at + 2, end, self.narrow, *base)
+            {
+                return self.loop_selection(l, block, &l.em.insns[start], defined);
+            }
+        }
+        if skip.mnemonic == "s_cbranch_execz" {
+            if skip.aux.imm <= 0 {
+                return Ok(false);
+            }
+            let end = branch::target(&l.em.insns, skip)?;
+            if !super::super::mask_flow::bounded(&l.em.insns, start + 2, end, self.narrow) {
+                return Ok(false);
+            }
+        } else {
+            // Without an empty-mask edge, scalars execute in every guest
+            // wave. Stop at the first mask write; a later branch must receive
+            // its own proof rather than being silently skipped here.
+            let next = l.em.insns[start + 1..].iter().find(|op| {
+                if kill::supported_comparison(op)
+                    || matches!(op.mnemonic.as_str(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
+                {
+                    return false;
+                }
+                op.dst.contains(&Opnd::ExecLo)
+                    || op.enc == Enc::Exp
+                    || op.enc == Enc::Sopp && !matches!(op.mnemonic.as_str(), "s_nop" | "s_waitcnt")
+                    || op.mnemonic.contains("saveexec")
+                    || op.mnemonic.contains("wrexec")
+                    || op.mnemonic.starts_with("v_cmpx_")
+            });
+            if !next.is_some_and(|op| op.dst == [Opnd::ExecLo])
+                && !super::super::terminal_exports(&l.em.insns, start + 1)
+            {
+                return Ok(false);
+            }
+        }
+        self.loop_selection(l, block, &l.em.insns[start], defined)
+    }
+
     pub(in super::super) fn lane_region(
         &mut self,
         l: &mut Lowering,
@@ -125,6 +250,7 @@ impl QuadExec {
         let mut saves = BTreeMap::from([(region.saved, (start, entry, before.clone()))]);
         let mut condition = entry.bit;
         for (at, step) in (start..region.end).zip(region.steps) {
+            self.forget_partial_definitions(defined);
             while edges.last().is_some_and(|e| e.end == at) {
                 edges.pop().expect("pending edge").join(self, defined);
             }
@@ -179,6 +305,10 @@ impl QuadExec {
                     l.body.write(Reg::ExecLo, block, self.exec.bit);
                 }
                 Step::Compare | Step::Vector => {
+                    let secondary = super::super::alu::carry_writes(ins, self.narrow);
+                    for edge in &mut edges {
+                        edge.written.extend(&secondary);
+                    }
                     if let Step::Compare = step {
                         for edge in &mut edges {
                             if let Opnd::Sgpr(n) = ins.dst[0] {
@@ -189,8 +319,7 @@ impl QuadExec {
                         }
                     }
                     if !self.instruction(l, block, ins, defined, packs)? {
-                        let dst = l.raster_alu(block, ins, defined)?;
-                        defined.insert(dst, Defined::Word);
+                        l.raster_alu_initialized(block, ins, defined)?;
                     }
                 }
                 Step::Nop => {}

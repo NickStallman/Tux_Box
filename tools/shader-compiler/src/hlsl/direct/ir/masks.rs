@@ -6,8 +6,14 @@ use std::collections::{HashMap, HashSet};
 use tuxbox_dxil::module::{BinOp, Cast, Predicate};
 
 impl Body {
-    pub(in super::super) fn mask_contains(&self, parent: Value, child: Value, false_flag: Value) -> bool {
-        self.mask_zero(parent, child, false_flag, &mut HashMap::new(), &mut 1024)
+    pub(in super::super) fn mask_contains(
+        &self,
+        parent: Value,
+        child: Value,
+        false_flag: Value,
+        true_word: Value,
+    ) -> bool {
+        self.mask_zero(parent, child, false_flag, true_word, &mut HashMap::new(), &mut 1024)
     }
 
     fn mask_zero(
@@ -15,24 +21,66 @@ impl Body {
         parent: Value,
         child: Value,
         false_flag: Value,
-        memo: &mut HashMap<Value, bool>,
+        true_word: Value,
+        memo: &mut HashMap<(Value, Value), bool>,
         budget: &mut usize,
     ) -> bool {
         let (parent, child) = (self.resolve(parent), self.resolve(child));
-        if child == parent || child == self.zero || child == false_flag {
+        if parent == true_word || child == parent || child == self.zero || child == false_flag {
             return true;
         }
-        if let Some(&known) = memo.get(&child) {
+        if let Some(&known) = memo.get(&(parent, child)) {
             return known;
         }
-        let Value::Result(id) = child else { return false };
         if *budget == 0 {
             return false;
         }
         *budget -= 1;
         // Cycles and incomplete loop phis establish no new proof.
-        memo.insert(child, false);
-        let mut zero = |v| self.mask_zero(parent, v, false_flag, memo, budget);
+        memo.insert((parent, child), false);
+        // Expanding a subset to its neighboring quad remains a subset of
+        // the earlier expanded mask. Callers record only converged quad reads.
+        let expanded = self.quad_masks.get(&parent).is_some_and(|&source| {
+            let child_source = self.quad_masks.get(&child).copied().unwrap_or(child);
+            self.mask_zero(source, child_source, false_flag, true_word, memo, budget)
+        });
+        let larger = if let Value::Result(p) = parent {
+            let mut contains = |value| self.mask_zero(value, child, false_flag, true_word, memo, budget);
+            match &self.insts[p as usize].0 {
+                Instruction::Binary(BinOp::Or, a, b) => contains(*a) || contains(*b),
+                Instruction::Binary(BinOp::And, a, b) => contains(*a) && contains(*b),
+                Instruction::Cast(Cast::ZExt | Cast::SExt, value, _) => contains(*value),
+                Instruction::Compare(Predicate::Ne, a, b) if *b == self.zero || *b == false_flag => contains(*a),
+                Instruction::Compare(Predicate::Ne, a, b) if *a == self.zero || *a == false_flag => contains(*b),
+                Instruction::Binary(..)
+                | Instruction::FastBinary(..)
+                | Instruction::Cast(..)
+                | Instruction::Compare(..)
+                | Instruction::FastCompare(..)
+                | Instruction::Select(..)
+                | Instruction::ExtractValue(..)
+                | Instruction::Call(..)
+                | Instruction::Phi(..)
+                | Instruction::Branch(_)
+                | Instruction::CondBranch(..)
+                | Instruction::Return(_)
+                | Instruction::Unreachable
+                | Instruction::Alloca(..)
+                | Instruction::Load(..)
+                | Instruction::Store(..)
+                | Instruction::GetElementPtr(..)
+                | Instruction::AtomicRmw(..)
+                | Instruction::CmpXchg(..) => false,
+            }
+        } else {
+            false
+        };
+        if expanded || larger {
+            memo.insert((parent, child), true);
+            return true;
+        }
+        let Value::Result(id) = child else { return false };
+        let mut zero = |v| self.mask_zero(parent, v, false_flag, true_word, memo, budget);
         let holds = match &self.insts[id as usize].0 {
             Instruction::Binary(BinOp::And, a, b) => zero(*a) || zero(*b),
             Instruction::Binary(BinOp::Or | BinOp::Xor, a, b) => zero(*a) && zero(*b),
@@ -41,7 +89,33 @@ impl Body {
             Instruction::Compare(Predicate::Ne, a, b) if *a == self.zero || *a == false_flag => zero(*b),
             Instruction::Select(c, a, b) => zero(*b) && (zero(*a) || zero(*c)),
             Instruction::Phi(_, incoming) => {
-                self.forward_phi(id) && !incoming.is_empty() && incoming.iter().all(|&(v, _)| zero(v))
+                let invariant = match parent {
+                    Value::Result(p) => self.forward_phi(p),
+                    Value::Global(_) | Value::Function(_) | Value::Constant(_) | Value::Argument(_) => true,
+                };
+                let paired = if let Value::Result(p) = parent
+                    && let Instruction::Phi(_, parents) = &self.insts[p as usize].0
+                    && let Some(owner) = self.blocks.iter().find(|b| b.phis.contains(&id))
+                    && owner.phis.contains(&p)
+                    && owner.sealed
+                    && !incoming.is_empty()
+                    && parents.len() == incoming.len()
+                {
+                    // Match both phis on the same edge. Unfolding just the
+                    // child could compare yesterday's mask with today's EXEC.
+                    incoming.iter().all(|&(child, pred)| {
+                        parents.iter().find(|&&(_, at)| at == pred).is_some_and(|&(parent, _)| {
+                            self.mask_zero(parent, child, false_flag, true_word, memo, budget)
+                        })
+                    })
+                } else {
+                    false
+                };
+                paired
+                    || ((invariant && self.blocks.iter().any(|b| b.phis.contains(&id) && b.sealed))
+                        || self.forward_phi(id))
+                        && !incoming.is_empty()
+                        && incoming.iter().all(|&(v, _)| self.mask_zero(parent, v, false_flag, true_word, memo, budget))
             }
             Instruction::Binary(..)
             | Instruction::FastBinary(..)
@@ -61,7 +135,7 @@ impl Body {
             | Instruction::AtomicRmw(..)
             | Instruction::CmpXchg(..) => false,
         };
-        memo.insert(child, holds);
+        memo.insert((parent, child), holds);
         holds
     }
 

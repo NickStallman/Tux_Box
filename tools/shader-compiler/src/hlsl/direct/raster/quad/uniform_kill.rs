@@ -111,8 +111,7 @@ impl QuadExec {
         let entry = defined.clone();
         for (i, op) in code[body..joined].iter().enumerate() {
             l.current = body + i;
-            let dst = l.raster_alu(block, op, defined)?;
-            defined.insert(dst, Defined::Word);
+            l.raster_alu_initialized(block, op, defined)?;
         }
         branch::merge_defs(defined, &entry, &BTreeSet::new(), false);
         if let Some(n) = temp {

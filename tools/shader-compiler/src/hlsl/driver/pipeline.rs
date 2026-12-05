@@ -297,7 +297,7 @@ fn translate_outputs_once_impl(
     if ex.stage == Stage::Mesh {
         return mesh::translate(ex, feeds_ps, output_order);
     }
-    let Some(prepared) = prepare_stage(ex, disassemble(&ex.isa), feeds_ps, lane_read_failed, false)? else {
+    let Some(prepared) = prepare_stage(ex, disassemble(&ex.isa), feeds_ps, lane_read_failed, false, None)? else {
         return persistent::translate(ex);
     };
     prepared.emit(output_order, stencil_target, lane_read_failed)
@@ -310,6 +310,7 @@ pub(super) fn prepare_stage<'a>(
     feeds_ps: Option<&InputInterp>,
     lane_read_failed: &mut bool,
     direct_raster: bool,
+    origins: Option<&BTreeMap<usize, usize>>,
 ) -> Result<Option<PreparedStage<'a>>, String> {
     if persistent::applies(ex) {
         return Ok(None);
@@ -547,6 +548,14 @@ pub(super) fn prepare_stage<'a>(
         }
     }
     let mut em = Emitter::new(ex, insns);
+    if let Some(origins) = origins {
+        // Private slots follow the runtime's sorted literal states recovered
+        // from the original ISA. Relocation changes only site keys.
+        em.private_samplers = origins
+            .iter()
+            .filter_map(|(&at, original)| em.private_samplers.get(original).map(|&slot| (at, slot)))
+            .collect();
+    }
     em.ray_queries = rays.queries;
     em.ray_query_captures = rays.captures;
     em.ray_query_attrs = rays.attrs;

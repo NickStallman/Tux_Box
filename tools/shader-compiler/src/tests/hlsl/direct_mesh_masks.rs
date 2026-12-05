@@ -147,7 +147,7 @@ fn find_first_bit_translates() {
 }
 
 #[test]
-fn a_default_mode_write_is_ignored() {
+fn a_default_mode_write_translates() {
     let mut words = plain_67();
     let insert = words.iter().position(|&w| w == 0xbf068014).expect("export count compare");
     // s_setreg_imm32_b32 MODE, 0

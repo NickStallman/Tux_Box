@@ -47,7 +47,7 @@ pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<C
         return Err("direct: incomplete compute instruction stream".into());
     }
     let lower = |insns| {
-        let prepared = pipeline::prepare_stage(ex, insns, None, &mut false, false)?
+        let prepared = pipeline::prepare_stage(ex, insns, None, &mut false, false, None)?
             .ok_or("direct: persistent compute lowering is not supported")?;
         if wave32_host && prepared.em.required_wave_size == Some(64) {
             return Err("direct: this program needs a paired wave64 lowering on a wave32 host".into());

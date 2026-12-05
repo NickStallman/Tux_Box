@@ -34,9 +34,13 @@ def program(stage, code, inputs, outputs, enabled=0, depth_control=0, wave32=Fal
     return container(stage << 16 | 0x60, data, parts)
 
 
-def texture_min_program(mode="full", *, wave32=False, returning=False, undefined=False, unknown_primitive=False):
+def texture_min_program(mode="full", *, wave32=False, returning=False, undefined=False, unknown_primitive=False, op="umin", dim=1, nsa=False, negative=False, wide=False, missing_high=False):
     # Integer texel coordinates and a value that crosses the initial value 17.
-    code = [*SAMPLER_PIXEL_CODE[:4], 0x7e0c0f02, 0x7e0e0f03, 0x4a080c89]
+    code = [*SAMPLER_PIXEL_CODE[:4], 0x7e0c0f02, 0x7e0e0f03, 0x4a080cc8 if negative or wide else 0x4a080c89]
+    if wide and not missing_high:
+        code += [0x360a0c83]
+    if dim == 2:
+        code += [0x36100c81, 0x36120c81]
     if mode != "full":
         code += [0xbe94037e if wave32 else 0xbe94047e]
         if mode == "quad":
@@ -49,7 +53,13 @@ def texture_min_program(mode="full", *, wave32=False, returning=False, undefined
         if mode == "primitive":
             code[0] = 0xbe800312
             code += [0xbf880003, 0xbefc0311 if unknown_primitive else 0xbefc0313]
-    code += [0xf0541108 | (0x2000 if returning else 0), 0x00010406 if not undefined else 0x00010418]
+    opcode = {"smin": 20, "umin": 21, "smax": 22, "umax": 23, "or": 25}[op]
+    if nsa:
+        code += [0x7e100291]  # Consecutive v8 is deliberately not the Z address.
+    code += [(0xf0001300 if wide else 0xf0001100) | opcode << 18 | dim << 3 | (2 if nsa else 0) | (0x2000 if returning else 0),
+             0x00010406 if not undefined else 0x00010418]
+    if nsa:
+        code += [0x00000007 if wide else 0xfafa0907]
     if mode == "bounded":
         code += [0xbefe0316 if wave32 else 0xbefe0416]
     if mode != "full":
@@ -61,11 +71,23 @@ def texture_min_program(mode="full", *, wave32=False, returning=False, undefined
                    used=[[0x303, 0, 0, 0, 0x11208 if mode == "primitive" else 0x10908]], bindings=[[6, 1, 0, 0]])
 
 
+WIDE_TEXTURE_ATOMICS = tuple((f"uav_wide_{int(narrow)}_{mode}_{int(nsa)}", narrow, mode, nsa)
+                            for narrow in (False, True) for mode in ("full", "mask", "empty")
+                            for nsa in (False, True))
+
+
 TEXTURE_MINS = tuple((f"uav_atomic_{mode}_{int(narrow)}", mode, narrow)
                      for mode in ("full", "mask", "empty", "bounded", "primitive") for narrow in (False, True))
 
 
-def survivor_execz_program(empty=True, predicate=False):
+TEXTURE_EXTREMA = tuple(
+    (f"uav_extremum_{op}_{dim}_{int(narrow)}_{mode}_{int(nsa)}", op, dim, narrow, mode, nsa)
+    for op in ("smin", "umin", "smax", "umax", "or") for dim in (1, 2)
+    for mode in ("full", "mask", "empty")
+    for narrow, nsa in [(mode == "empty" or op.endswith("max"), dim == 2 and mode == "mask")])
+
+
+def survivor_execz_program(empty=True, predicate=False, terminal_wait=False):
     # Removed lanes and survivors are disjoint. A write in their
     # intersection leaves v8 intact even with an undefined VGPR source.
     # The SGPR write still executes, and EXECZ sees the surviving wave.
@@ -81,7 +103,7 @@ def survivor_execz_program(empty=True, predicate=False):
         live[restore:restore] = [0xbe8a246a, 0x7e0e029f, 0xbefe040a]
     branch = live.index(0xbf840000)
     live[branch] |= len(live) - branch - 1
-    live.extend((0xbefe0404, 0xf8001890, 0, 0xbf810000))
+    live.extend((0xbefe0404, *((0xbf8c3f70, 0xbf800000) if terminal_wait else ()), 0xf8001890, 0, 0xbf810000))
     return program(0, live, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
 
 
@@ -93,6 +115,20 @@ def uniform_loop_program(increment=0x4a121281):
             0xbefe0414, 0xf800180f, 0x090a090a, 0xbf810000)
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102,
                    user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def rotated_copy_loop_program(wave32=False, rounds=3, varying=False):
+    # The first trip skips the copy into v8. The last trip leaves its new v10
+    # uncopied, so both entry and exit register versions affect the output.
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x7e100287, 0x7e120280, 0xbf820001, 0x7e10030a,
+            0x4a140d08, 0x4a121306 if varying else 0x4a121281,
+            0x7d860000 | (9 << 9) | (128 + rounds), 0xbf86fffb,
+            0xbefe0028 | mov, 0xf800180f, 0x090a080a, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
 
 
 def counted_loop_program(rounds=3, scc1=False, whole_quad=True, clobber_mask=False, explicit_exec=True):
@@ -115,6 +151,291 @@ def counted_loop_program(rounds=3, scc1=False, whole_quad=True, clobber_mask=Fal
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
 
 
+def loop_complement_program(wave32=False, varying=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c81, 0x7e100280, 0xbe9e0380]
+    head = len(code)
+    code += [0x7e140306 if varying else 0x7e140297, 0xbeaa007e | mov,
+             0x7daa0e80, 0xbf880002, 0x7e140306, 0x4a101508,
+             0x8a7e7e2a if wave32 else 0x8afe7e2a, 0xbf880002,
+             0x7e04050a, 0x4a101002, 0xbefe002a | mov,
+             0x801e811e, 0xbf06831e]
+    code += [0xbf840000 | ((head-len(code)-1) & 0xffff), 0xbefe0028 | mov,
+             0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def predicate_loop_program(wave32=False, update=False, clobber=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c81, 0x7d8a0e80, 0x7e100280, 0xbe9e0380]
+    head = len(code)
+    # v10 = VCC ? x : 0. CMPX below changes EXEC alone.
+    code += [0x02140c80, 0x4a101508, 0xbeaa007e | mov, 0x7daa0e80,
+             0xbefe002a | mov, 0x801e811e]
+    if update:
+        code += [0x7d840e80]
+    if clobber:
+        code += [0xbeea0387]
+    code += [0xbf06831e]
+    code += [0xbf840000 | ((head - len(code) - 1) & 0xffff), 0xbefe0028 | mov,
+             0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def selected_counted_loop_program(rounds=3, wave32=False, empty=False, escape=False):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c80 if empty else 0x360e0c81, 0x7e10028b,
+            0xbeaa007e | mov, 0x7daa0e80, 0xbf880000]
+    outer = len(code) - 1
+    code += [0xbe9e0380, 0xbe9f0380 | rounds, 0xbf06801f, 0xbf850000]
+    skip = len(code) - 1
+    head = len(code)
+    code += [0x801e811e, 0x4a100d08, 0xbf071f1e]
+    latch = len(code)
+    code += [0xbf850000 | ((head - latch - 1) & 0xffff)]
+    code[skip] |= len(code) - skip - 1
+    code[outer] |= len(code) - outer - 1
+    code += [0xbefe002a | mov]
+    if escape:
+        code += [0x7e10021e]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+SELECTED_COUNTED_LOOPS = tuple((f"selected_counted_{int(narrow)}_{int(empty)}_{rounds}", rounds, narrow, empty)
+                               for narrow in (False, True) for empty in (False, True) for rounds in (0, 1, 3))
+
+
+def mask_difference_program(wave32=False, empty=False, unrelated=False):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c80 if empty else 0x360e0c84, 0x7e10028b,
+            0xbe94007e | mov, 0x7d8a0e80, 0xbe96006a | mov,
+            0x877e167e if wave32 else 0x87fe167e,
+            0x360e0c81, 0x7d8a0e80, 0x877e6a7e if wave32 else 0x87fe6a7e]
+    if unrelated:
+        code += [0x360e0c82, 0x7d8a0e80, 0xbe98006a | mov]
+    code += [((0x8a6a187e if wave32 else 0x8aea187e) if unrelated
+              else (0x8a6a167e if wave32 else 0x8aea167e)), 0xbf870001,
+             0x7e100297, 0xbefe0014 | mov, 0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def shrinking_exec_loop_program(wave32=False, limit_mask=7, escape=False, widen=False, form="and"):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x36140c80 | limit_mask, 0x7e100280, 0x7e120280, 0xbe9e0380]
+    head = len(code)
+    if widen:
+        code += [0xbefe0028 | mov]
+    if form == "cmpx":
+        code += [0x7da21509]
+    else:
+        code += [0x7d821509, (0xbe943c6a if wave32 else 0xbe94246a) if form == "save"
+                 else (0x877e6a7e if wave32 else 0x87fe6a7e)]
+    if form == "branch":
+        code += [0xbf06811e, 0xbf850001]
+    code += [0x4a100d08, 0x4a121281, 0x801e811e]
+    latch = len(code)
+    if form == "split":
+        code += [0xbf880001, 0xbf820000 | ((head - latch - 2) & 0xffff)]
+    else:
+        code += [0xbf890000 | ((head - latch - 1) & 0xffff)]
+    code += [0xbefe0028 | mov]
+    if escape:
+        code += [0x7e10021e]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+SHRINKING_LOOPS = tuple((f"shrinking_loop_{form}_{int(narrow)}_{limit}", narrow, limit, form)
+                       for form in ("and", "cmpx", "save", "branch", "split")
+                       for narrow in (False, True) for limit in (0, 1, 3, 7))
+
+
+def nested_counted_loop_program(wave32=False, empty=False, outer_rounds=2, inner_rounds=3):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c80 if empty else 0x360e0c81, 0x7e10028b,
+            0xbeaa007e | mov, 0x7daa0e80, 0xbf880000,
+            0xbe9e0380, 0xbe9f0380 | outer_rounds, 0xbf06801f, 0xbf850000]
+    guard = 7
+    outer_skip = len(code) - 1
+    outer_head = len(code)
+    code += [0xbea00380, 0xbea10380 | inner_rounds, 0xbf068021, 0xbf850000]
+    inner_skip = len(code) - 1
+    inner_head = len(code)
+    code += [0x80208120, 0x4a100d08, 0xbf072120]
+    code += [0xbf850000 | ((inner_head - len(code) - 1) & 0xffff)]
+    code[inner_skip] |= len(code) - inner_skip - 1
+    code += [0x801e811e, 0xbf071f1e]
+    code += [0xbf850000 | ((outer_head - len(code) - 1) & 0xffff)]
+    code[outer_skip] |= len(code) - outer_skip - 1
+    code[guard] |= len(code) - guard - 1
+    code += [0xbefe002a | mov, 0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+NESTED_COUNTED_LOOPS = tuple((f"nested_counted_{int(narrow)}_{int(empty)}_{outer}_{inner}", narrow, empty, outer, inner)
+                            for narrow in (False, True) for empty in (False, True)
+                            for outer, inner in ((2, 3), (0, 3), (2, 0)))
+
+
+def masked_scalar_loop_program(wave32=False, rounds=3, guarded=False, empty=False, widen_guard=False):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0xbeaa007e | mov, 0x7e0c0f02, 0x360e0c80 if empty else 0x360e0c84 if widen_guard else 0x360e0c81, 0x7e10028b,
+            0xbe9e0380, 0xbe9f0380 | rounds, 0xbf06801f, 0xbf850000]
+    skip = len(code) - 1
+    head = len(code)
+    code += [0xbefe002a | mov, 0x7d8a0e80, 0xbeac3c6a if wave32 else 0xbeac246a]
+    body = [*([0xbefe002a | mov] if widen_guard else []), 0x4a100d08]
+    if guarded:
+        code += [0xbf880000 | len(body)]
+    code += [*body, 0xbefe002c | mov, 0x801e811e, 0xbf071f1e]
+    code += [0xbf850000 | ((head - len(code) - 1) & 0xffff)]
+    code[skip] |= len(code) - skip - 1
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+MASKED_SCALAR_LOOPS = tuple((f"masked_scalar_{int(narrow)}_{rounds}_{int(guarded)}_{int(empty)}",
+                            narrow, rounds, guarded, empty)
+                           for narrow in (False, True) for rounds in (0, 1, 3)
+                           for guarded in (False, True) for empty in (False, True))
+
+
+def raster_byte_pack_program(mode=0):
+    code = [0xbea8047e, 0xbefe0a7e, 0x7e0c0f02, 0x360e0c83, 0x7e1002ff, 0xdeadbeef]
+    source = 2
+    if mode == 1:
+        code += [0x101404ff, 0x42000000]
+        source = 10
+    elif mode == 2:
+        code += [0x08140480]
+        source = 10
+    elif mode == 3:
+        code += [0x7e1402ff, 0x7fc12345]
+        source = 10
+    code += [0xd55e0008, 0x04220f00 | source, 0xbefe0428, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
+def rotated_mask_loop_program(wave32=False, missing_driver=False, scc_read=False, leading=False, clobber=False):
+    # The first trip bypasses the back-edge-only EXEC restore. Every lane
+    # accumulates X for (X & 3) + 1 trips, retiring independently.
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x36120c83, 0x7e100280, 0x7e140280]
+    if not missing_driver:
+        code += [0xbe94007e | mov]
+    entry = len(code)
+    code += [0xbf820001, 0x877e1416 if wave32 else 0x87fe1416]
+    if leading:
+        code += [0x7e160309]
+    code += [0xbe96007e | mov]
+    if clobber:
+        code += [0xbe970380]
+    if scc_read:
+        code += [0x850b8180]
+    code += [0x4a100d08, 0x4a141481, 0x7da8130a,
+             0x8a147e14 if wave32 else 0x8a947e14]
+    code += [0xbf850000 | ((entry + 1 - len(code) - 1) & 0xffff),
+             0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def rotated_predicate_loop_program(wave32=False, empty=False, escape=False, widen=False, fresh=False, clobber=False, condition_select=False, scratch_mask=False, covered_inputs=False, driver_condition=None, narrow_again=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x36120c80 if empty else 0x36120c83,
+            0x7e100280, 0xbe9e0380, 0xbe8e007e | mov, 0xbe84007e | mov]
+    if covered_inputs:
+        code[2:2] = [0x7e100280, 0xbefe0028 | mov]
+    if fresh:
+        code.remove(0x7e100280)
+    if driver_condition is not None:
+        code += [0xbe900380 | int(driver_condition), 0xbf068010,
+                 0x8512807e if wave32 else 0x8592807e]
+    entry = len(code)
+    code += [0xbf820000]
+    body = len(code)
+    code += [0x877e0e00 if wave32 else 0x87fe0e00, 0x801e811e, 0x7e100297 if fresh else 0x4a100d08]
+    if driver_condition is not None:
+        add = code.pop()
+        if narrow_again:
+            code += [0x7daa1280]
+        code += [0x8a6a127e if wave32 else 0x8aea127e, 0xbf860001, add]
+    if scratch_mask:
+        code += [0xbe800387]
+    if widen:
+        code += [0xbefe0028 | mov]
+    test = len(code)
+    code[entry] |= test - entry - 1
+    code += [0xd4c20000, 0x00003d09]
+    if condition_select:
+        code += [0xd501000a, 0x00018280, 0x7d8414c1]
+    code += [(0xbe803c6a if wave32 else 0xbe80246a) if condition_select else
+             (0xbe803c00 if wave32 else 0xbe802400),
+             0x8a0e7e0e if wave32 else 0x8a8e7e0e]
+    if clobber:
+        code += [0xbe800380 if wave32 else 0xbe810380]
+    latch = len(code)
+    code += [0xbf850000 | ((body - latch - 1) & 0xffff), 0xbefe0004 | mov]
+    if escape:
+        code += [0x7e10021e]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def remaining_mask_loop_program(wave32=False, empty=False, escape=False, widen=False, undefined_driver=False):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x36120c87, 0x7e100280]
+    if not undefined_driver:
+        code += [(0xbe940080 if empty else 0xbe94007e) | mov]
+    code += [0xbe9e0380]
+    head = len(code)
+    code += [0xbefe0014 | mov, 0x7d84121e, 0xbe963c6a if wave32 else 0xbe96246a]
+    if widen:
+        code += [0xbefe0028 | mov]
+    code += [0x4a100d08, 0x801e811e, 0x8a147e14 if wave32 else 0x8a947e14, 0xbefe0014 | mov]
+    code += [0xbf850000 | ((head - len(code) - 1) & 0xffff)]
+    code += [0xbefe0028 | mov]
+    if escape:
+        code += [0x7e10021e]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+REMAINING_MASK_LOOPS = tuple((f"remaining_mask_{int(narrow)}_{int(empty)}", narrow, empty)
+                            for narrow in (False, True) for empty in (False, True))
+
+
+def wave32_scalar_hi_program(wave32=True):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x80009f08, 0x92018000, 0x816ba000, 0x7e0c0f02, 0x7d820c87,
+            0x7e080201, 0x7e0a026b, 0xbefe0028 | mov, 0xf800180f, 0x05040504, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
 COUNTED_LOOPS = tuple(
     (f"counted_{'scc1' if scc1 else 'scc0'}_{mode}_{rounds}", rounds, scc1, full, explicit)
     for scc1 in (False, True) for mode, full, explicit in (("plain", False, False), ("covered", False, True), ("full", True, True))
@@ -128,7 +449,12 @@ COUNTED_RESOURCE_LOOPS = tuple(
 )
 
 
-def counted_resource_loop_program(kind="cbv", whole_quad=True, clobber_descriptor=False, explicit_exec=True):
+VCC_RESOURCE_LOOPS = tuple(
+    ("counted_cbv_vcc" if kind == "cbv" else f"sample_counted_{kind}_vcc", kind, True, True)
+    for kind in ("cbv", "lz", "l", "d", "implicit", "mix", "survivor_lz"))
+
+
+def counted_resource_loop_program(kind="cbv", whole_quad=True, clobber_descriptor=False, explicit_exec=True, vcc=False, varying=False):
     survivors = kind.startswith("survivor_")
     if survivors:
         kind = kind.removeprefix("survivor_")
@@ -170,9 +496,10 @@ def counted_resource_loop_program(kind="cbv", whole_quad=True, clobber_descripto
     head = len(code)
     if clobber_descriptor:
         code += [0xbe840380]
-    code += [*body, 0x801e811e, 0xbf06831e]
+    code += [*body, 0x801e811e]
+    code += [0xd4c2006a, 0x00020483 if varying else 0x00003c83] if vcc else [0xbf06831e]
     latch = len(code)
-    code += [0xbf840000 | ((head - latch - 1) & 0xffff)]
+    code += [(0xbf860000 if vcc else 0xbf840000) | ((head - latch - 1) & 0xffff)]
     code += ([0xbefe0428] if explicit_exec else []) + [*output, 0xbf810000]
     if survivors:
         code[5] |= len(code) - 6
@@ -266,7 +593,7 @@ GUARDED_VCCS = tuple(
 COMBINED_VCCS = tuple(
     (f"guarded_combine_{op}_{int(first)}_{int(second)}_{int(narrow)}_{int(empty)}_{int(firstlane)}",
      first, second, op, narrow, empty, firstlane)
-    for op in ("and", "or", "xor", "andn", "select")
+    for op in ("and", "or", "xor", "andn", "select", "notor")
     for first in (False, True) for second in (False, True) for narrow in (False, True)
     for empty in (False, True) for firstlane in (False, True)
     if not empty or first and not second
@@ -303,9 +630,11 @@ def combined_vcc_program(first=True, second=False, op="and", wave32=False, empty
             0xd4c20000, 0x02000c80 | int(first), 0xd4c20002,
             (0x02020e80 if varying else 0x02000c80) | int(second)]
     opcode = {"and": 0x87800200, "or": 0x88800200, "xor": 0x89800200,
-              "andn": 0x8a800200, "select": 0x85800200}[op]
+              "andn": 0x8a800200, "select": 0x85800200, "notor": 0x88800200}[op]
     if op == "select":
         code += [0xbf068106]
+    if op == "notor":
+        code += [0x8980c100]
     code += [opcode, 0x87ea007e]
     if firstlane:
         code += [0xd501000a, 0x00012e91 if sgpr_select else 0x01a92e91, 0x7e0c050a, 0x7e100206]
@@ -318,7 +647,7 @@ def combined_vcc_program(first=True, second=False, op="and", wave32=False, empty
     code += [0xf800180f, 0x08080808, 0xbf810000]
     if wave32:
         masks = {0xbea8047e: 0xbea8037e, 0xbefe0428: 0xbefe0328, 0x87ea007e: 0x876a007e,
-                 opcode: opcode & ~(1 << 23)}
+                 opcode: opcode & ~(1 << 23), 0x8980c100: 0x8900c100}
         code = [masks.get(word, word) for word in code]
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
@@ -328,8 +657,1172 @@ def combined_vcc_program(first=True, second=False, op="and", wave32=False, empty
 def combined_vcc_result(first, second, op, clipped, firstlane):
     a, b = first != clipped, second != clipped
     flag = {"and": a and b, "or": a or b, "xor": a != b, "andn": a and not b,
-            "select": a if not clipped else b}[op]
+            "select": a if not clipped else b, "notor": not a or b}[op]
     return 23 if flag else 17 if firstlane else 11
+
+
+def carry_chain_program(wave32=False, sgpr=False, kind="add", bias=0, mode="full", missing=False, clobber=False, escape=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x4a0c0c80 | bias, 0x7e100281, 0x7e120280,
+            0xd6ff0008, 0x02021106]
+    if not missing:
+        code += [0x7d8a0d06]
+    if mode != "full":
+        code += [0xbeaa007e | mov, 0x7e0e0f02, 0x360e0e80 if mode == "empty" else 0x360e0e81, 0x7daa0e80]
+    dest = 20 if sgpr else 106
+    if not missing:
+        code += [(0xd70f0008 if kind == "add" else 0xd7100008) | dest << 8,
+                 0x02018308 if kind == "add" else 0x02010308]
+    if clobber:
+        code += [0xbe950382]
+    if kind == "add":
+        code += [0xd5281409, 0x005212c1] if sgpr else [0x501212c1]
+    else:
+        code += [0xd5290009 | dest << 8, (dest << 18) | 0x00010109]
+    if mode != "full":
+        code += [0xbefe002a | mov]
+    code += [0xbefe0028 | mov]
+    if escape:
+        code += [0x7e100214]
+    code += [0xf800180f, 0x09080908, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+CARRY_CHAINS = tuple((f"carry_chain_{int(narrow)}_{int(sgpr)}_{kind}_{bias}_{mode}", narrow, sgpr, kind, bias, mode)
+                     for narrow in (False, True) for sgpr in (False, True) for kind in ("add", "sub")
+                     for bias in (0, 24, 56) for mode in ("full", "odd", "empty"))
+
+
+def guarded_carry_program(wave32=False, kind="sgpr", escape=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x7e10028b, 0x7d840d06]
+    if kind == "sgpr":
+        code += [0xbe96006a | mov]
+    code += [0x360e0c84, 0xd4c50018, 0x02010107,
+             0x877e187e if wave32 else 0x87fe187e, 0xbe94007e | mov, 0xbf880000]
+    skip = len(code) - 1
+    code += [0xbefe0014 | mov]
+    if kind == "compact":
+        code += [0x501010c1]
+    else:
+        code += [0xd70f1608 if kind == "sgpr" else 0xd70f6a08, 0x02018308]
+    choose = [0xd5010008, 0x00592e8b if kind == "sgpr" else 0x01a92e8b]
+    if not escape:
+        code += choose
+    code[skip] |= len(code) - skip - 1
+    code += [0xbefe0028 | mov]
+    if escape:
+        code += choose
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+GUARDED_CARRIES = tuple((f"carry_guard_{int(narrow)}_{kind}", narrow, kind)
+                        for narrow in (False, True) for kind in ("sgpr", "vcc", "compact"))
+
+
+def pair_shift_program(op="left", wave32=False, bias=0, mode="full", missing=False):
+    mov = 0x300 if wave32 else 0x400
+    dst = 8 if wave32 else 10
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x4a0c0c80 | bias, 0x7e1002ff, 0x12345678]
+    if not missing:
+        code += [0x7e1202ff, 0x89abcdef]
+    code += [0x7e14028b, 0x7e16028d]
+    if mode != "full":
+        code += [0xbeaa007e | mov, 0x7e0e0f02, 0x360e0e80 if mode == "empty" else 0x360e0e81, 0x7daa0e80]
+    shift = {"left": 0xd6ff0000, "right": 0xd7000000, "arith": 0xd7010000}[op]
+    code += [shift | dst, 0x02021106]
+    if mode != "full":
+        code += [0xbefe002a | mov]
+    code += [0xbefe0028 | mov, 0xf800180f, dst | (dst+1)<<8 | dst<<16 | (dst+1)<<24, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+PAIR_SHIFTS = tuple((f"pair_shift_{op}_{int(narrow)}_{bias}_{mode}", op, narrow, bias, mode)
+                    for op in ("left", "right", "arith") for narrow in (False, True)
+                    for bias in (0, 24, 56, 64) for mode in ("full", "odd", "empty"))
+
+
+def lane_waterfall_program(kind="numeric", wave32=False, mode="full", counter=False, escape=False, cross=False, implicit=False, counterk=False, vcc_carry=False, escape_read=False, changed_coords=False, partial_coords=False, stale_driver=False):
+    mov = 0x300 if wave32 else 0x400
+    nested = kind == "heapimplicit" and mode == "full"
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e]
+    if kind in ("heap", "heapimplicit"):
+        code += [0xbe980309, 0xbe990380, *SAMPLER_PIXEL_CODE[4:10 if partial_coords or nested else 14]]
+    elif kind == "implicit":
+        code += [0xbe980309, 0xbe990380, *SAMPLER_PIXEL_CODE[4:10]]
+    elif kind == "sample":
+        code += list(SAMPLER_PIXEL_CODE[:10])
+    elif kind == "cbv":
+        code += list(PIXEL_CODE[:5])
+    code += [0x7e0c0f02, 0x360c0c81 if kind in ("heap", "heapimplicit") else 0x360c0c83, 0x7e10028b, 0xbe9e0380, 0xbeaa007e | mov]
+    if nested or kind == "implicit" and mode == "odd":
+        # Coordinates first exist in the selected whole quads, including helpers.
+        code += [0x7e0e0f02, 0x360e0e90, 0x7da40e80,
+                 0xbefe097e if wave32 else 0xbefe0a7e]
+    if kind in ("implicit", "heapimplicit") and not partial_coords:
+        code += [0x7e080302, 0x7e0a02f0]
+    if mode != "full":
+        code += [0x7e0e0f02, 0x360e0e80 if mode == "empty" else 0x360e0e81, 0x7daa0e80, 0xbf880000]
+        skip = len(code) - 1
+    if partial_coords:
+        code += [0x7e080302, 0x7e0a02f0]
+    # Place the driver just past the four sampler words and the table base.
+    driver = 26 if kind == "heapimplicit" and mode == "odd" else 44
+    code += [0xbe80007e | (driver << 16) | mov]
+    if vcc_carry:
+        code += [0x7e120297, 0x7d840d06]
+    if nested:
+        # Outer key y&1, inner key (x^y)&1. Recombining both must select x&1.
+        code += [0x7e0e0f03, 0x360e0e81, 0x3a0c0d07, 0x7d8a0e80, 0xbeb2007e | mov]
+        outer_head = len(code)
+        code += [0x7e400507, 0x7da40e20, 0xbeb4007e | mov, 0xbe80007e | (driver << 16) | mov]
+    head = len(code)
+    if kind == "implicit" and mode == "odd":
+        code += [0xbefd0380]  # s_mov_b32 null, 0 at the branch target
+    code += [0x7e000506, 0x7da40c00]
+    if nested:
+        code += [0x89002000]  # s_xor_b32 s0, s0, s32
+    if kind == "reset":
+        code += [0xbe9e0380, 0xb79e0001, 0x7e10021e]
+    elif counterk:
+        code += [0xb79e0001, 0x7e10021e]
+    elif vcc_carry:
+        code += [0x0210128b, 0x7d840c80]
+    elif counter:
+        code += [0x801e811e, 0x7e10021e]
+    elif cross:
+        code += [0xd8d48000, 0x08000006]
+    elif kind in ("heap", "heapimplicit"):
+        code += [0x8f028500, 0xf40c010c, 0x04000000, 0xf0800108 if kind == "heapimplicit" else 0xf09c0108, 0x00a10804]
+    elif kind == "cbv":
+        code += [0x8f028200, 0xf4200082, 0x04000000, 0x4a101002]
+    elif kind == "implicit":
+        code += [0xf40c010c, 0xfa000000, 0xf0800108, 0x00a10804]
+    elif kind == "sample":
+        code += [0x7e080200, 0x7e080d04, 0x7e0a02ff, 0x3e800000,
+                 0xd54b0004, 0x03fe0b04, 0x3e000000, 0x7e0a02f0, 0xf0800108 if implicit else 0xf09c0108, 0x00a10804]
+    else:
+        code += [0x93028700, 0x4a101002]
+    if changed_coords:
+        code += [0x7e0802f0]
+    tail = (0xbe804700 if wave32 else 0xbe803a00) | (driver << 16) | driver
+    code += [tail + (2 << 16) if stale_driver else tail]
+    latch = len(code)
+    code += [0xbf890000 | ((head - latch - 1) & 0xffff)]
+    if nested:
+        code += [0xbefe0034 | mov, 0xbeb24732 if wave32 else 0xbeb23a32]
+        code += [0xbf890000 | ((outer_head - len(code) - 1) & 0xffff)]
+    if mode != "full":
+        code[skip] |= len(code) - skip - 1
+    code += [0xbefe002a | mov, 0xbefe0028 | mov]
+    if nested:
+        code += [0x0210108b]  # v_cndmask_b32 v8, 11, v8, incoming VCC
+    if escape_read:
+        code += [0x7e000506, 0x7e100200]
+    if escape:
+        code += [0x7e100200]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    kw = dict(user=[[0, 0, 1, 500, 8], [5, 0, 1, 0, 9]],
+              used=[[2, 0, 500, 0, 0x804], [0x401, 0, 0, 0, 0]],
+              bindings=[[2, 0, 500, 500], [1, 0, 0, 0]], features=1 << 25) if kind in ("heap", "heapimplicit") else dict(user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES) if kind in ("sample", "implicit") else (
+        dict(user=PIXEL_USER, used=[[0x302, 16, 5, 0, 0x10904]], bindings=[[2, 1, 5, 5]]) if kind == "cbv" else {})
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32, **kw)
+
+
+LANE_WATERFALLS = tuple((f"{'sample_heap_' if kind in ('heap', 'heapimplicit') else 'sample_' if kind in ('sample', 'implicit') else ''}waterfall_lane_{kind}_{int(narrow)}_{mode}", kind, narrow, mode)
+                        for kind in ("numeric", "cbv", "sample", "heap", "reset", "implicit", "heapimplicit") for narrow in (False, True)
+                        for mode in ("full", "odd", "empty"))
+
+
+def private_sampler_layout_program(looped=False):
+    # Original byte order sees the linear state first. Execution of the late
+    # arm sees point first; relocation must retain the runtime's original slots.
+    code = [0xbe9e0308, *SAMPLER_PIXEL_CODE[:4], *SAMPLER_PIXEL_CODE[10:14], 0x7e10028b,
+            0xbf06801e, 0xbf850000]
+    choose = len(code) - 1
+    common = len(code)
+    code += [*SAMPLER_PIXEL_CODE[4:10], 0xf09c0108, 0x00a10704, 0xbf820000]
+    skip = len(code) - 1
+    late = len(code)
+    point = [0x10000000 if w == 0x18500000 else w for w in SAMPLER_PIXEL_CODE[4:10]]
+    code += [*point, 0xf09c0108, 0x00a10804]
+    back = len(code)
+    code += [0xbf820000 | ((common - back - 1) & 0xffff)]
+    join = len(code)
+    if looped:
+        code += [0xbe9e0380, 0x4a101081, 0x801e811e, 0xbf06831e, 0xbf84fffc]
+    code += [0xf800180f, 0x08070807, 0xbf810000]
+    code[choose] |= late - choose - 1
+    code[skip] |= join - skip - 1
+    return program(0, code, [], [("SV_Target", 0, 64, 1, 0, 15, 0)],
+                   user=[*SAMPLER_PIXEL_USER, [0, 0, 1, 500, 8]],
+                   used=[*SAMPLER_PIXEL_USED, [2, 0, 500, 0, 0x804]],
+                   bindings=[*SAMPLER_PIXEL_RESOURCES, [1, 0, 1, 1], [2, 0, 500, 500]])
+
+
+def uniform_waterfall_program(wave32=False, scalar_latch=False, varying=False, clobber=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0xbeaa007e | mov,
+            0xbeac007e | mov, 0x7e10028b, 0x7e0c0f02 if varying else 0x7e0c0208, 0xbe9e0380]
+    head = len(code)
+    code += [0x7e000506, 0x7da40c00, 0x4a101087, 0x801e811e]
+    if clobber:
+        code += [0xbeac0380]
+    code += [0xbeac472c if wave32 else 0xbeac3a2c]
+    latch = len(code)
+    code += [(0xbf850000 if scalar_latch else 0xbf890000) | ((head - latch - 1) & 0xffff),
+             0xbefe0028 | mov, 0x7e12021e, 0x7e140200, 0xf800180f, 0x080a0908, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def shrinking_quad_validity_program(wave32=False, fresh=True):
+    mov = 0x300 if wave32 else 0x400
+    # Opcode destinations below are ordinary SGPR pairs, not VCC.
+    and_exec = 0x877e0000 if wave32 else 0x87fe0000
+    andn = 0x8a280000 if wave32 else 0x8aa80000
+    wqm44 = 0xbeac0928 if wave32 else 0xbeac0a28
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0xbeaa007e | mov,
+            0x7e0c0f02, 0x360c0c81, 0x7daa0c80, andn | 0x7e28, 0xbf840000]
+    first = len(code) - 1
+    code += [wqm44, and_exec | 0x2c2a]
+    if fresh:
+        code += [0x7e100297]
+    code += [0xbeae007e | mov, 0x7e0c0f02, 0x360c0c84, 0x7daa0c80, andn | 0x7e28, 0xbf840000]
+    second = len(code) - 1
+    code += [wqm44, and_exec | 0x2c7e, wqm44, and_exec | 0x2c2a, 0x7e120308, 0xbefe0028 | mov,
+             0xf800180f, 0x09090909, 0xbf810000]
+    null = len(code)
+    code += [0xbefe0028 | mov, 0xf8001890, 0, 0xbf810000]
+    for at in (first, second):
+        code[at] |= null - at - 1
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def accumulated_validity_program(wave32=False, missing=False, partial=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0xbeaa007e | mov,
+            0x7e0c0f02, 0x360c0c81, 0x7e0e0f03, 0x360e0e81,
+            0x7daa0c80]
+    if not missing:
+        code += [0x7e101502] if partial else [0x7e100297]
+    code += [0xbeac007e | mov, 0xbefe002a | mov, 0x7da40e80, 0xbf880002, 0xbe9e0381, 0x7e10029f,
+             0xbefe002a | mov, 0xbefe002c | mov, 0x7e120308, 0xf800180f, 0x09090909, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def covered_alu_program(wave32=False, missing=False, exchange=False, kill=False, observe=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov]
+    if not missing:
+        code += [0x7e140302]  # v10 receives position.x only in covered lanes
+    code += [0xbefe097e if wave32 else 0xbefe0a7e, 0x561404f2, 0x7e160f0a]
+    if exchange:
+        code += [0xd8d48000, 0x0b00000b]  # a helper could supply an undefined v11
+    if kill:
+        code += [0x7da8168f, 0x8a287e28 if wave32 else 0x8aa87e28, 0xbf840000]
+        skip = len(code) - 1
+        if observe:
+            code += [0xbeaa007e | mov]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x0b0b0b0b, 0xbf810000]
+    if kill:
+        code[skip] |= len(code) - skip - 1
+        code += [0xbefe0028 | mov, 0xf8001890, 0, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def strongest_definition_program(wave32=False, missing_word=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c84, 0x7e10028b, 0x7daa0e80, 0x7e121502,
+            0xbeac007e | mov, 0x360e0c81, 0x7daa0e80]
+    if not missing_word:
+        code += [0x7e120302]
+    code += [0xbeae007e | mov, 0x360e0c82, 0x7daa0e80,
+             0x877e7e2e if wave32 else 0x87fe7e2e, 0xbefe002e | mov,
+             0x7e100309, 0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def nested_partial_program(wave32=False, bad_word=False, bad_high=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0xbeaa007e | mov, 0x7e0c0f02, 0x360e0c84, 0x7e10028b,
+            0x7daa0e80, 0xbf880000, 0x7e121502]
+    outer = 7
+    code += [0x7e100309] if bad_word else [0x7e1016f9, 0x00050609] if bad_high else [0x7e101709]
+    code[outer] |= len(code) - outer - 1
+    code += [0x8a7e7e2a if wave32 else 0x8afe7e2a,
+             0x360e0c81, 0xbeac007e | mov, 0x7daa0e80, 0xbf880001,
+             0x7e10029f, 0xbefe002c | mov, 0xbefe002a | mov,
+             0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def alias_guard_program(wave32=False, mode="quad", borrowed=False, escape=False, clobber=False, firstlane=False):
+    mov = 0x300 if wave32 else 0x400
+    mask = {"quad": 4, "odd": 1, "empty": 0}[mode]
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c80 | mask, 0x7e10028b]
+    if firstlane:
+        code += [0x7e12028b]
+    if borrowed:
+        code += [0xbe94007e | mov]
+    code += [0x7d8a0e80, 0x877e6a7e if wave32 else 0x87fe6a7e]
+    if not borrowed:
+        code += [0xbe94007e | mov]
+    code += [0xbf880000]
+    skip = len(code) - 1
+    if clobber:
+        code += [0xbe950382]
+    code += [0xbefe0014 | mov]
+    code += [0x7e120297, 0x7e380509, 0x7e10021c] if firstlane else [0x7e100297]
+    code += [0xbe9e039f]
+    code[skip] |= len(code) - skip - 1
+    code += [0xbefe0028 | mov]
+    if escape:
+        code += [0x7e10021e]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def joined_validity_program(wave32=False, half=False, missing=False, widen=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x7e10028b, 0xbf068008, 0xbf850000]
+    choose = len(code) - 1
+    code += [0x360e0c81, 0x7daa0e80, 0xbe94007e | mov,
+             0x7e121502 if half else 0x7e120302, 0x897e7e7e if wave32 else 0x89fe7e7e, 0xbf820000]
+    leave = len(code) - 1
+    code[choose] |= len(code) - choose - 1
+    code += [0x360e0c82, 0x7daa0e80, 0xbe94007e | mov]
+    if not missing:
+        code += [0x7e121502 if half else 0x7e120302]
+    code += [0x897e7e7e if wave32 else 0x89fe7e7e]
+    code[leave] |= len(code) - leave - 1
+    code += [0xbefe0028 | mov if widen else 0xbefe0014 | mov,
+             0x7e101709 if half else 0x7e100309, 0xbefe0028 | mov,
+             0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def partial_mask_restore_program(wave32=False, missing=False, high=False, full_word=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360e0c84, 0x7e10028b, 0x7daa0e80, 0xbf880000]
+    skip = len(code) - 1
+    if not missing:
+        code += [0x7e121502]
+    code += [0xbeac007e | mov, 0x360e0c81, 0x7daa0e80, 0x7e100297,
+             0x877e7e2c if wave32 else 0x87fe7e2c, 0xbefe002c | mov]
+    code += [0x7e100309] if full_word else [0x7e1016f9, 0x00050609] if high else [0x7e101709]
+    code[skip] |= len(code) - skip - 1
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def sdwa_compare_program(wave32=False, kind="byte", mode="full", missing=False):
+    # Upper garbage must not enter a selected byte/word comparison. CMPX
+    # changes EXEC only, and its guest restore preserves the unselected 11.
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x360c0c83, 0x38100cff, 0xdeadbe80 if kind == "signed" else 0xdeadbe00,
+            0x7e0c0308, 0x7e10028b]
+    if not missing:
+        code += [0x7e0e02ff, 0xbeef0002]
+    if mode != "full":
+        code += [0x36120c80 if mode == "empty" else 0x36120c81,
+                 0x7daa1280]
+    if kind == "arms":
+        # Both halves of the saved mask initialize v12. The SDWA comparison
+        # in the first arm selects a byte before writing its SGPR predicate.
+        code += [0xbeaa007e | mov, 0x36120c82, 0x7daa1280,
+                 0x7d840ef9, 0x04009406, 0xd501000c, 0x00512e8b,
+                 0x8a7e7e2a if wave32 else 0x8afe7e2a, 0x7e18028b,
+                 0xbefe002a | mov, 0x7e10030c]
+    elif kind == "select":
+        code += [0xbeaa007e | mov, 0xbe9b0382, 0x7da236f9, 0x86000006,
+                 0x7e100297, 0xbefe002a | mov]
+    elif kind == "signed":
+        code += [0xbe9b03ff, 0xffffff82, 0x7d0236f9, 0x86080006, 0xd5010008, 0x01a92e8b]
+    elif kind == "saved":
+        code += [0x7d840ef9, 0x04009406, 0xd5010008, 0x00512e8b]
+    else:
+        code += [0x7d840ef9, 0x04000006, 0xd5010008, 0x01a92e8b]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+SDWA_COMPARES = tuple((f"sdwa_compare_{int(narrow)}_{kind}_{mode}", narrow, kind, mode)
+                      for narrow in (False, True) for kind in ("byte", "saved", "select", "signed", "arms")
+                      for mode in ("full", "odd", "empty"))
+
+
+def narrow_compare_program(wave32=False, kind="half", bad=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0x7e100297]
+    if kind == "pair":
+        code += [0x7e100280]
+        if not bad:
+            code += [0x7e120f02]
+        code += [0x7dca1080, 0x7e100297, 0x0210108b]
+    else:
+        code += [0x7e121502]
+        if bad:
+            code += [0x7e1416f9, 0x00050609]
+        if kind == "select":
+            code[2] = 0x7e10028b
+            code += [0xbeaa007e | mov, 0x7db212f0, 0x7e100297, 0xbefe002a | mov]
+        elif kind == "saved":
+            code += [0xd4c90014, 0x020212f0, 0xd5010008, 0x00512e8b]
+        else:
+            code += [0x7d9212f0, 0x0210108b]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+NARROW_COMPARES = tuple((f"narrow_compare_{int(narrow)}_{kind}", narrow, kind)
+                        for narrow in (False, True) for kind in ("half", "saved", "select", "pair"))
+
+
+def dimensional_load_program(dim=2, wave32=False, mode="full", heap=False, missing=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e]
+    if heap:
+        code += [0xbe980309, 0xbe990380, 0x8f028508, 0xf40c010c, 0x04000000]
+    else:
+        code += list(SAMPLER_PIXEL_CODE[:4])
+    code += [0x7e0c0f02, 0x36080c81, 0x7e0a0f03, 0x360a0a81]
+    if dim == 2 and not missing:
+        code += [0x2c0c0c81, 0x360c0c81]
+    elif dim == 2:
+        code += [0x7e0c029f]
+    code += [0x7e10028b]
+    if mode != "full":
+        code += [0x7e120f02, 0x36121280 if mode == "empty" else 0x36121281,
+                 0xbeaa007e | mov, 0x7daa1280, 0xbf880000]
+        skip = len(code) - 1
+    code += [0xf0000100 | dim << 3, 0x00010804 if not missing else 0x00010818]
+    code += [0x06101080]
+    if mode != "full":
+        code[skip] |= len(code) - skip - 1
+        code += [0xbefe002a | mov]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8], [5, 0, 1, 0, 9]] if heap else SAMPLER_PIXEL_USER,
+                   used=[[2, 0, 500, 0, 0x804], [0x401, 0, 0, 0, 0]] if heap else SAMPLER_PIXEL_USED,
+                   bindings=[[2, 0, 500, 500], [1, 0, 0, 0]] if heap else SAMPLER_PIXEL_RESOURCES,
+                   features=1 << 25 if heap else 0)
+
+
+DIMENSIONAL_LOADS = tuple((f"sample_{'heap_' if heap else ''}load_{kind}_{int(narrow)}_{mode}", dim, narrow, mode, heap)
+                         for kind, dim in (("line", 0), ("volume", 2)) for narrow in (False, True)
+                         for mode in ("full", "odd", "empty") for heap in (False, True))
+
+
+def dimensional_sample_program(dim=0, wave32=False, mode="full", mismatch=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            *SAMPLER_PIXEL_CODE[:14], 0x7e0c02ff, 0x3f400000, 0x7e10028b]
+    if mode != "full":
+        code += [0x7e120f02, 0x36121280 if mode == "empty" else 0x36121281,
+                 0xbeaa007e | mov, 0x7daa1280, 0xbf880000]
+        skip = len(code) - 1
+    code += [0xf09c0100 | dim << 3, 0x00a10804]
+    if mode != "full":
+        code[skip] |= len(code) - skip - 1
+        code += [0xbefe002a | mov]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    if mismatch:
+        code[code.index(0xf09c0100 | dim << 3)] ^= 1 << 3
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+
+
+DIMENSIONAL_SAMPLES = tuple((f"sample_{kind}_{int(narrow)}_{mode}", dim, narrow, mode)
+                           for kind, dim in (("line", 0), ("volume", 2))
+                           for narrow in (False, True) for mode in ("full", "odd", "empty"))
+
+
+def guarded_rounding_program(wave32=False, mode="odd", escape=False):
+    mov = 0x300 if wave32 else 0x400
+    save = 0x3c00 if wave32 else 0x2400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x7e14028b, 0x7e1002ff, 0x3f801c00, 0xba800881, 3,
+            0x360e0c84, 0x7d8a0e80, 0xbe94006a | save, 0xbf880000]
+    outer = len(code) - 1
+    code += [0x360e0c81, 0x7d8a0e80 if mode == "odd" else 0x7d840e82 if mode == "empty" else 0x7d840d06,
+             0xbe96006a | save, 0xbf880000]
+    inner = len(code) - 1
+    code += [0xba800881, 0, 0x7e121508, 0x7e141709]
+    end = len(code)
+    code[outer] |= end - outer - 1
+    code[inner] |= end - inner - 1
+    code += [0xbefe0014 | mov]
+    if escape:
+        code += [0x7e121508, 0x7e141709]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x0a0a0a0a, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+GUARDED_ROUNDING = tuple((f"round_guard_{int(narrow)}_{mode}", narrow, mode)
+                         for narrow in (False, True) for mode in ("odd", "quad", "empty"))
+
+
+def array_comparison_program(wave32=False, mode="full", nsa=False, missing_layer=False):
+    at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
+    sampler = tuple(0xb0143092 if w == 0xb0140092 else w for w in SAMPLER_PIXEL_CODE[:at])
+    code = [0xbe90030a, *sampler, 0xbea8037e if wave32 else 0xbea8047e,
+            0x7e0602ff, 0x3e800000, 0x7e0802f0, 0x7e100287]
+    if not missing_layer:
+        code += [0x7e0c0c10]
+    if mode != "full":
+        code += [0x7e0e0f02, 0x360e0e81, 0x7daa0e80 if mode == "odd" else 0x7da40e82,
+                 0xbf880003 if nsa else 0xbf880002]
+    code += [0xf0bc012a if nsa else 0xf0bc0128, 0x00a10803]
+    if nsa:
+        code += [0x00060504]
+    code += [0xbefe0328 if wave32 else 0xbefe0428, 0xf8001801, 8, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x102, wave32=wave32,
+                   user=[*SAMPLER_PIXEL_USER, [0, 0, 1, 500, 0x10a]],
+                   used=[*SAMPLER_PIXEL_USED, [2, 0, 500, 0, 0x10a04]],
+                   bindings=[*SAMPLER_PIXEL_RESOURCES, [2, 0, 500, 500]])
+
+
+ARRAY_COMPARISONS = tuple((f"sample_array_compare_{int(narrow)}_{mode}_{int(nsa)}", narrow, mode, nsa)
+                          for narrow in (False, True) for mode in ("full", "odd", "empty")
+                          for nsa in (False, True))
+
+
+def half_conversion_program(wave32=False, mode="low", value=0x3fc00000):
+    code = [0x7e1002ff, value, 0x7e121508]
+    if mode == "move":
+        code += [0x7e160309, 0x7e14170b, 0xf800180f, 0x0a0a0a0a, 0xbf810000]
+    elif mode == "bad_move":
+        code += [0x7e160309, 0xf800180f, 0x0b0b0b0b, 0xbf810000]
+    elif mode == "pack":
+        code += [0x7e1002ff, 0x40200000, 0x7e1214f9, 0x00061508,
+                 0x7e141709, 0x7e1616f9, 0x00050609,
+                 0xf800180f, 0x08090b0a, 0xbf810000]
+    elif mode == "bad_full":
+        code += [0xf800180f, 0x09090909, 0xbf810000]
+    else:
+        code += [0x7e1416f9, 0x00050609] if mode == "bad_high" else [0x7e141709]
+        code += [0xf800180f, 0x0a0a0a0a, 0xbf810000]
+    return program(0, code, [], [("SV_Target", 0, 64, 1, 0, 15, 0)], wave32=wave32)
+
+
+HALF_CONVERSIONS = tuple((f"half_convert_{int(narrow)}_{mode}_{value}", narrow, mode, value)
+                         for narrow in (False, True) for mode in ("low", "move", "pack")
+                         for value in (0x3fc00000, 0xc0200000, 0x33800000, 0x477fe000))
+
+
+def loop_uniformity_program(wave32=False, selected_update=True):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e10028b, 0x7e0c0f02, 0x360c0c81, 0xbe9e0380]
+    head = len(code)
+    code += [0x7e000508, 0x7e120200, 0xbeaa007e | mov]
+    if selected_update:
+        code += [0x7daa0c80]
+    code += [0x4a101081, 0xbefe002a | mov, 0x801e811e, 0xbf06821e]
+    latch = len(code)
+    code += [0xbf840000 | ((head - latch - 1) & 0xffff),
+             0xbefe0028 | mov, 0xf800180f, 0x09090909, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def unskipped_chain_program(wave32=False, mode="full", clobber=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e10028b, 0x7e0c0f02, 0x7e0e0f03,
+            0x360c0c80 if mode == "first_empty" else 0x360c0c84,
+            0x360e0e80 if mode == "second_empty" else 0x360e0e81,
+            0xbeaa007e | mov, 0x7daa0c80, 0x7e100297, 0xbeac007e | mov,
+            0x7daa0e80, 0x7e10029f]
+    if clobber:
+        code += [0xbeaa038b if wave32 else 0xbeab038b]
+    code += [0xbefe002a | mov, 0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+UNSKIPPED_CHAINS = tuple((f"unskipped_chain_{int(narrow)}_{mode}", narrow, mode)
+                         for narrow in (False, True) for mode in ("full", "first_empty", "second_empty"))
+
+
+def terminal_export_program(wave32=False, mode="odd", targets=1, vm=True, earlier=False, restore=False, expand=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e100297, 0x7e12029f, 0x7e1402af,
+            0x7e0c0281 if mode == "full" else 0x7e0c0280 if mode == "empty" else 0x7e0c0f02]
+    if mode == "odd":
+        code += [0x360c0c81]
+    if earlier:
+        code += [0xf800000f, 0x08080808]
+    code += [0x7daa0c80]
+    if expand:
+        code += [0xbefe097e if wave32 else 0xbefe0a7e]
+    for target in range(int(earlier), targets):
+        last = target == targets - 1
+        code += [0xf800000f | target << 4 | (0x1800 if last and vm else 0), 0x01010101 * (8 + target)]
+        if restore and target == 0:
+            code += [0xbefe0028 | mov]
+    code += [0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", k, 64, 1, k, 15, 0) for k in range(targets)], enabled=0x102, wave32=wave32)
+
+
+TERMINAL_EXPORTS = tuple((f"terminal_export_{targets}_{int(narrow)}_{int(expand)}_{mode}", narrow, mode, targets, expand)
+                         for targets in (1, 3) for narrow in (False, True) for expand in (False, True) for mode in ("full", "odd", "empty"))
+
+
+def nested_live_program(wave32=False, empty=False, escape=False, bad_null=False):
+    mov = 0x300 if wave32 else 0x400
+    and_op = 0x87000000 if wave32 else 0x87800000
+    code = [0xbe890380, 0xf4080004, 0xfa000000,
+            0xbe9c007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0xbe9e007e | mov,
+            0x7e10028b, 0x7e0c0f02, 0x360c0c83, 0x7e0e0f03, 0x360e0e81,
+            0x7da40c84 if empty else 0x7da40c81, 0xbf880008,
+            0xf4200400, 0xfa000000, 0x7d840e10,
+            0xbe943c6a if wave32 else 0xbe94246a,
+            0x8a1c7e1c if wave32 else 0x8a9c7e1c, 0xbf840007,
+            and_op | 0x7e1c14, 0x7e10029f, and_op | 0x7e1c1e,
+            0xbefe001c | mov, 0xf800180f, 0x08080808, 0xbf810000,
+            0xbefe0014 | mov if bad_null else 0xbefe001c | mov,
+            0xf8001890, 0, 0xbf810000]
+    if escape:
+        code[20] = 0xbe9c0014 | mov
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[3, 0, 1, 5, 8]], used=[[0x302, 0, 5, 0, 0x804]], bindings=[[2, 1, 5, 5]])
+
+
+def shared_backup_program(wave32=False, empty=False, missing=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e10028b, 0x7e0c0f02, 0x7e0e0f03,
+            0x360c0c80 if empty else 0x360c0c84, 0x360e0e80 if empty else 0x360e0e81,
+            0xbf068008, 0xbf850005, 0xbeaa007e | mov, 0x7daa0c80, 0xbf880000,
+            0x7e100297, 0xbf820000, 0xbeaa007e | mov, 0x7daa0e80, 0xbf880000, 0x7e10029f]
+    common = len(code)
+    for at in (11, 13, 16):
+        code[at] |= common - at - 1
+    if missing:
+        code[14] = 0xbf800000
+    code += [0xbefe002a | mov, 0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def uniform_buffer_program(wave32=False, mode="full", varying=False, cbv=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            *PIXEL_CODE[:5], 0x7e10028b, 0x7e0c0f02, 0x7e120288,
+            0x360c0c80 if mode == "empty" else 0x360c0c84]
+    if varying:
+        code[9:10] = [0x36120c81, 0x34121282]
+    if mode != "full":
+        code += [0xbeaa007e | mov, 0x7daa0c80, 0xbf880000]
+        skip = len(code) - 1
+    code += [0xe0301000, 0x80010709, 0xbf8c3f70, 0x7e3c0507, 0x7e10021e]
+    if mode != "full":
+        code[skip] |= len(code) - skip - 1
+        code += [0xbefe002a | mov]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=PIXEL_USER, used=[[0x302, 16, 5, 0, 0x10904]] if cbv else PIXEL_USED,
+                   bindings=[[2, 1, 5, 5]] if cbv else PIXEL_RESOURCES)
+
+
+UNIFORM_BUFFERS = tuple((f"{kind}_{int(narrow)}_{mode}", narrow, mode)
+                       for kind in ("uniform_buffer", "uniform_cbv")
+                       for narrow in (False, True) for mode in ("full", "odd", "empty"))
+
+
+def vector_limits_program(op="max", missing=False):
+    code = [0x7e0c0f02, 0x380c0cff, 0x80000000, 0x7e0e02ff, 0x40000003]
+    if not missing:
+        code += [0x7e1002c2]
+    ops = {"max": [0x28120f06], "mulhi": [0xd56c0009, 0x02020f06],
+           "median": [0xd5590009, 0x04220f06]}
+    code += [*ops[op], 0xf800180f, 0x09090909, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
+def scalar_limits_program(op="umin", limit=0x80000000):
+    opcode = {"imin": 0x83000000, "umin": 0x83800000, "imax": 0x84000000, "umax": 0x84800000}[op]
+    code = [0xbe8203ff, limit, opcode | 0x0208, 0x85018b97,
+            0x7e000200, 0x7e020201, 0x7e040208, 0x7e060202,
+            0xf800180f, 0x03020100, 0xbf810000]
+    return program(0, code, [], [("SV_Target", 0, 64, 1, 0, 15, 0)],
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+SCALAR_LIMITS = tuple((f"scalar_limits_{op}_{limit}", op, limit)
+                      for op in ("imin", "umin", "imax", "umax") for limit in (0, 0x80000000))
+
+
+def uniform_sample_program(wave32=False, mode="full", half=False, varying=False):
+    mov = 0x300 if wave32 else 0x400
+    at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
+    header = list(SAMPLER_PIXEL_CODE[:at])
+    if half:
+        coord = header.index(0x7e0802ff)
+        header[coord:] = [0x7e1202ff, 0x3600, 0x7e1402ff, 0x3800, 0xd7110004, 0x00021509, 0xbf8cc07f]
+    if varying:
+        coord = header.index(0x7e0802ff)
+        header[coord:coord + 2] = [0x7e080302, 0x100808ff, 0x3d000000]
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            *header, 0x7e10028b, 0x7e0c0f02, 0x360c0c80 if mode == "empty" else 0x360c0c84]
+    if mode != "full":
+        code += [0xbeaa007e | mov, 0x7daa0c80, 0xbf880000]
+        skip = len(code) - 1
+    code += [0xf09c0108, 0x40a10704 if half else 0x00a10704, 0xbf8c3f70,
+             0x7e3c0507, 0x7e10021e]
+    if mode != "full":
+        code[skip] |= len(code) - skip - 1
+        code += [0xbefe002a | mov]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+
+
+UNIFORM_SAMPLES = tuple((f"sample_uniform_{int(narrow)}_{int(half)}_{mode}", narrow, mode, half)
+                        for narrow in (False, True) for half in (False, True) for mode in ("full", "odd", "empty"))
+
+
+def crossing_nested_program(wave32=False):
+    # The scalar edge enters the innermost selection before the outer restore.
+    mov = 0x300 if wave32 else 0x400
+    complement = 0x8a7e7e00 if wave32 else 0x8afe7e00
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0xbeaa007e | mov,
+            0x7e0c0f02, 0x7e0e0f03, 0x36120c82, 0x360c0c81, 0x360e0e81, 0x7e10028b, 0x7e14028b,
+            0x7daa1280, 0xbf880000]
+    outer = len(code) - 1
+    code += [0xbeac007e | mov, 0x7daa0c80, 0x7e100297, complement | 44, 0xbf880000]
+    middle = len(code) - 1
+    code += [0xbf068008, 0xbf850000]
+    uniform = len(code) - 1
+    code += [0xbeae007e | mov, 0x7daa0e80, 0x7e10029f, complement | 46, 0xbf880000, 0x7e1002af]
+    for edge in (middle, uniform, len(code) - 2):
+        code[edge] |= len(code) - edge - 1
+    code += [0xbefe002c | mov, 0x7e140308]
+    code[outer] |= len(code) - outer - 1
+    code += [0xbefe002a | mov, 0xbefe0028 | mov, 0xf800180f, 0x0a080a08, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def crossing_selection_program(wave32=False, empty=False, undefined=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0xbeaa007e | mov, 0x7e10028b, 0x7e0c0f02,
+            0x360c0c80 if empty else 0x360c0c84,
+            0xbf068008, 0xbf850003, 0x7daa0c80, 0xbf880002,
+            0x7e100297, 0x4a101081, 0xbefe002a | mov, 0xbefe0028 | mov,
+            0xf800180f, 0x08080808, 0xbf810000]
+    if undefined:
+        code[3] = 0xbf800000
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def relative_join_program(wave32=False, empty=False, varying=False, escape=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e10028b, 0x7e0c0f02, 0x360c0c80 if empty else 0x360c0c84,
+            0x7daa0c80, 0xbf880000, 0xbf068008, 0xbf850003,
+            0xd4c2006a, 0x00010080, 0xbf820002, 0xd4c2006a, 0x00010081]
+    if varying:
+        code[10] = 0x00020c80
+    if not escape:
+        code += [0x876a6a7e if wave32 else 0x87ea6a7e, 0xbf860001, 0x7e100297, 0xbf800000]
+    code[6] |= len(code) - 7
+    code += [0xbefe0028 | mov]
+    if escape:
+        code += [0xbf860001, 0x7e100297]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def joined_mask_program(wave32=False, vcc=False, bad_arm=False, predicate_use=False):
+    code = [0xbea8047e, 0xbefe0a7e, 0x7e10028b, 0x7e0c0f02]
+    if vcc:
+        code += [0xd4c20000, 0x00001081, 0xd4c20002, 0x00001082]
+    else:
+        code += [0x360e0c81, 0x7d8a0e80, 0xbe80046a, 0x360e0c82, 0x7d8a0e80, 0xbe82046a]
+    if predicate_use:
+        code += [0x7e000297, 0x7e02028b]
+    then = 0xbeea0400 if vcc else 0xbe840400
+    other = 0xbeea0402 if vcc else 0xbe840402
+    if bad_arm:
+        other = 0xbeea0381 if vcc else 0xbe840381
+    code += [0xbf068008, 0xbf850002, then, 0xbf820001, other]
+    if predicate_use:
+        code += [0x02100101]
+    elif vcc:
+        code += [0x87ea6a7e, 0xbf860001, 0x7e100297]
+    else:
+        code += [0xbeaa2404, 0xbf880001, 0x7e100297]
+    code += [0xbefe0428, 0xf800180f, 0x08080808, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbefe0a7e: 0xbefe097e,
+                 0xbe80046a: 0xbe80036a, 0xbe82046a: 0xbe82036a,
+                 0xbeea0400: 0xbeea0300, 0xbeea0402: 0xbeea0302,
+                 0xbe840400: 0xbe840300, 0xbe840402: 0xbe840302,
+                 0x87ea6a7e: 0x876a6a7e, 0xbeaa2404: 0xbeaa3c04, 0xbefe0428: 0xbefe0328}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+JOINED_MASKS = tuple((f"joined_mask_{int(narrow)}_{int(vcc)}", narrow, vcc)
+                     for narrow in (False, True) for vcc in (False, True))
+
+
+def typed_buffer_store_program(wave32=False, mode="full", missing=False, widen=False, srv=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbe890380, 0xf4080404, 0xfa000000, 0xbea8007e | mov,
+            0x7e0c0f02, 0x7e0e0f03, 0xd7460006, 0x04190907,
+            0x7e100302, 0x7e120303, 0x7e1402f2]
+    if not missing:
+        code += [0x7e1602f4]
+    if widen:
+        code += [0xbefe097e if wave32 else 0xbefe0a7e]
+    if mode == "zero":
+        code += [0x7da40c91]  # The single pixel with linear index 17 writes element zero.
+    elif mode != "full":
+        code += [0x360e0c81, 0x7da40e82 if mode == "empty" else 0x7daa0e80]
+    if mode != "full":
+        code += [0xbf880002]
+    code += [0xe01c0000 if mode == "zero" else 0xe01c2000, 0x800408ff if mode == "zero" else 0x80040806,
+             0xbefe0028 | mov, 0xf800180f, 0x0b0a0908, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[3, 0, 1, 3, 8]], used=[[0x300 if srv else 0x303, 0, 3, 4, 0x804]],
+                   bindings=[[3 if srv else 6, 2, 3, 3]])
+
+
+TYPED_BUFFER_STORES = tuple((f"typed_store_{int(narrow)}_{mode}", narrow, mode)
+                            for narrow in (False, True) for mode in ("full", "odd", "empty", "zero"))
+
+
+def typed_buffer_read_program(channels=4, wave32=False, mode="full", uav=False, structured=False, bad_address=False):
+    zero_index = mode.startswith("zero")
+    selected_mode = mode.removeprefix("zero") or "full"
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbe890380, 0xf4080404, 0xfa000000, 0xbea8007e | mov,
+            0x7e0c0f02, 0x360c0c81, 0x7e10028b, 0x7e12028b, 0x7e14028b, 0x7e16028b]
+    if selected_mode != "full":
+        code += [0x7daa0c80 if selected_mode == "odd" else 0x7da40c82, 0xbf880002]
+    code += [(0xe0000000 if zero_index else 0xe0002000) | (channels - 1) << 18 | (0x1000 if bad_address else 0), 0x800408ff if zero_index else 0x80040806,
+             0xbefe0028 | mov, 0xf800180f, 0x0b0a0908, 0xbf810000]
+    kind = (8 if uav else 5) if structured else (6 if uav else 3)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[3, 0, 1, 3, 8]], used=[[0x303 if uav else 0x300, 0, 3, 4, 0x804]],
+                   bindings=[[kind, 2, 3, 3]])
+
+
+TYPED_BUFFER_READS = tuple(
+    (f"typed_read_{'uav' if uav else 'srv'}_{channels}_{int(narrow)}_{mode}", channels, narrow, mode, uav)
+    for uav in (False, True) for channels in range(1, 5) for mode in ("full", "odd", "empty", "zero", "zeroodd", "zeroempty")
+    for narrow in [uav or mode.endswith("empty")])
+
+
+def parent_predicate_program(wave32=False, empty_parent=False, empty_child=False, escape=False, looped=False, rounds=3, clobber_alias=False):
+    code = [0x7e0c0f02, 0x7e0e0f03, 0x360c0c80 if empty_parent else 0x360c0c84,
+            0x360e0e80 if empty_child else 0x360e0e81, 0x7e10028b, 0xbea8047e,
+            0x7daa0c80, 0xbf880000, 0xbe860308, 0xd4c20000, 0x00000c81,
+            0xbeaa047e]
+    if looped:
+        code += [0xbe9e0380]
+    head = len(code)
+    code += [0x7d8a0e80, 0xbeac246a, 0xbf880000, 0x87ea007e]
+    child_skip = len(code) - 2
+    if escape:
+        child = len(code)
+        code += [0xbefe042a]
+    code += [0xbf860001, 0x4a101083 if looped else 0x7e100297]
+    if not escape:
+        child = len(code)
+        code += [0xbefe042a]
+    if looped:
+        if clobber_alias:
+            code += [0xbeaa0400]
+        code += [0x801e811e, 0xbf06801e | rounds << 8]
+        latch = len(code)
+        code += [0xbf840000 | ((head - latch - 1) & 0xffff)]
+    outer = len(code)
+    code += [0xbefe0428, 0xf800180f, 0x08080808, 0xbf810000]
+    code[7] |= outer - 8
+    code[child_skip] |= child - child_skip - 1
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbeaa047e: 0xbeaa037e, 0xbeac246a: 0xbeac3c6a,
+                 0x87ea007e: 0x876a007e, 0xbefe042a: 0xbefe032a, 0xbefe0428: 0xbefe0328,
+                 0xbeaa0400: 0xbeaa0300}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+PARENT_PREDICATES = tuple((f"parent_predicate_{int(narrow)}_{int(parent)}_{int(child)}", narrow, parent, child)
+                          for narrow in (False, True) for parent, child in ((False, False), (True, False), (False, True)))
+
+
+LOOP_PARENT_PREDICATES = tuple(
+    (f"loop_parent_predicate_{int(narrow)}_{int(parent)}_{int(child)}_{rounds}", narrow, parent, child, rounds)
+    for _, narrow, parent, child in PARENT_PREDICATES for rounds in (1,3))
+
+
+def nested_vcc_loop_program(guarded=False, varying=False):
+    code = [0xbea8047e, 0xbefe0a7e, 0x7e0e0280, 0x7e100280, 0x7e120280]
+    outer = len(code)
+    code += [0x7e140308]
+    guard = None
+    if guarded:
+        code += [0xbf068008, 0xbf850000]
+        guard = len(code) - 1
+    inner = len(code)
+    code += [0x4a121281, 0x4a141481, 0xd4c2006a, 0x00020483 if varying else 0x00021483,
+             0x87ea6a7e]
+    latch = len(code)
+    code += [0xbf860000 | ((inner - latch - 1) & 0xffff)]
+    if guard is not None:
+        code[guard] |= len(code) - guard - 1
+    code += [0x4a0e0e81, 0xd4c2006a, 0x00020e82, 0x87ea6a7e]
+    latch = len(code)
+    code += [0xbf860000 | ((outer - latch - 1) & 0xffff), 0xbefe0428,
+             0xf800180f, 0x09090909, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def resource_info_program(dim=1, mask=11, mip=0, wave32=False, mode="full", undefined=False, heap=False, short_descriptor=False, clobber_descriptor=False):
+    mov = 0x0300 if wave32 else 0x0400
+    descriptor = [0xbe800309, 0xbe810380, 0x8f028508, 0xf40c0100, 0x04000000] if heap else SAMPLER_PIXEL_CODE[:4]
+    if heap and short_descriptor:
+        descriptor[3] = 0xf4080100
+    code = [*descriptor, 0xbea8007e | mov,
+            0x7e10028b, 0x7e12028b, 0x7e14028b, 0x7e16028b, 0x7e180280 | mip]
+    if mode != "full":
+        code += [0x7e0c0f02, 0x360c0c80 | (mode == "odd"), 0x7daa0c80, 0xbf880002]
+    if clobber_descriptor:
+        code += [0xbe870380]
+    code += [0xf0380000 | mask << 8 | dim << 3, 0x000108fa if undefined else 0x0001080c,
+             0xbefe0028 | mov, 0xf800180f, 0x0b0a0908, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8], [5, 0, 1, 0, 9]] if heap else SAMPLER_PIXEL_USER,
+                   used=[[2, 0, 500, 0, 0x804]] if heap else SAMPLER_PIXEL_USED,
+                   bindings=[[2, 0, 500, 500]] if heap else SAMPLER_PIXEL_RESOURCES,
+                   features=1 << 25 if heap else 0)
+
+
+RESOURCE_INFOS = tuple(
+    (f"{'sample_array_resinfo' if dim == 5 else 'sample_resinfo'}_{mask}_{mip}_{int(narrow)}_{mode}",
+     dim, mask, mip, narrow, mode)
+    for dim in (1, 5) for mask in ((1, 3, 8, 11) if dim == 1 else (4, 15, 9, 8))
+    for mip in (0, 1) for mode, narrow in (("full", False), ("odd", False), ("empty", True))
+    if mode == "full" or mask == (11 if dim == 1 else 15))
+
+
+HEAP_RESOURCE_INFOS = tuple(
+    (f"sample_heap_resinfo_{mask}_0_{int(mode == 'empty')}_{mode}", 1, mask, 0, mode == "empty", mode)
+    for mask in (3, 8, 11) for mode in ("full", "odd", "empty"))
+
+
+def descriptor_loop_program(wave32=False, clobber_high=False):
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0xbe980309, 0xbe990380, *SAMPLER_PIXEL_CODE[4:14], 0xbe9e0380, 0x7e000280]
+    head = len(code)
+    code += [0xf40c010c, 0xfa000000, 0xf09c0108, 0x00a10704, 0xbf8c3f70, 0x06000f00]
+    if clobber_high:
+        code += [0xbe990381]
+    code += [0x801e811e, 0xbf06831e]
+    latch = len(code)
+    code += [0xbf840000 | ((head - latch - 1) & 0xffff), 0xbefe0028 | mov,
+             0xf8001801, 0, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x102, wave32=wave32,
+                   user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+
+
+def scalar_vcc_scratch_program(wave32=False, high=False, after_compare=False, predicate=False):
+    mov = 0x0300 if wave32 else 0x0400
+    source = 107 if high else 106
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x8000bf08 | (source << 16), 0x7e0c0f02]
+    if not after_compare:
+        code += [0x7e100200 | source]
+    code += [0x7d820c87]
+    if after_compare:
+        code += [0x7e100200 | source]
+    if predicate:
+        # A full integer in VCC is not a normalized predicate for this lane.
+        code = code[:3] + [0x02100280]
+    code += [0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+VCC_SCRATCH = tuple((f"vcc_scratch_{int(narrow)}_{int(high)}_{int(after)}", narrow, high, after)
+                    for narrow in (False, True) for high in (False, True) for after in (False, True)
+                    if not after or narrow and high)
+
+
+def backward_diamond_program(conditional=False, looped=False):
+    # A backward address does not imply a loop: both arms join the earlier
+    # common block, which jumps over the later else arm to the export.
+    code = [0x7e10028b, 0xbf068008, 0xbf850004, 0x7e100297, 0xbf820000,
+            0x4a101087, 0xbf820000, 0x7e10029f]
+    if conditional:
+        code += [0xbf068108, 0xbf840000, 0x7e1002a9]
+    else:
+        code += [0xbf820000]
+    export = len(code)
+    if looped:
+        code += [0xbe9e0380, 0x4a101081, 0x801e811e, 0xbf06831e, 0xbf84fffc]
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    code[4] = 0xbf820000 | (5 - 4 - 1)
+    code[6] = 0xbf820000 | (export - 6 - 1)
+    branch = 9 if conditional else 8
+    code[branch] |= (5 - branch - 1) & 0xffff
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def subset_restore_program(wave32=False, widen=False):
+    # v8 exists on odd columns. Its value remains defined on the complement
+    # of a narrower child, even though that complement has a new mask SSA ID.
+    code = [0xbeac047e, 0xbefe0a7e, 0xbeaa047e, 0x7e0c0f02, 0x360e0c81,
+            0x7e12028b, 0x7d8a0e80, 0x87fe6a7e, 0x7e100297, 0xbea8047e,
+            0x360e0c83, 0x7d840e83, 0x87fe6a7e, 0x7e10029f,
+            0x8afe7e2a if widen else 0x8afe7e28, 0x7e120308, 0xbefe042a,
+            0x87fe2c7e, 0xf800180f, 0x09090909, 0xbf810000]
+    if wave32:
+        masks = {0xbeac047e: 0xbeac037e, 0xbefe0a7e: 0xbefe097e, 0xbeaa047e: 0xbeaa037e,
+                 0x87fe6a7e: 0x877e6a7e, 0xbea8047e: 0xbea8037e, 0x8afe7e28: 0x8a7e7e28,
+                 0x8afe7e2a: 0x8a7e7e2a, 0xbefe042a: 0xbefe032a, 0x87fe2c7e: 0x877e2c7e}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def buffer_extremum_program(op="umax", wave32=False, mode="odd", returning=False, typed=False):
+    opcode = {"smin": 53, "umin": 54, "smax": 55, "umax": 56}[op]
+    code = [0xbe890380, 0xf4080404, 0xfa000000, 0xbea8047e,
+            0x7e080f02, 0x7e0a0f03, 0x4a0c0880 | 17,
+            0x7e0e0297]
+    if mode == "quad":
+        code += [0xbefe0a7e]
+    if mode in ("odd", "empty"):
+        code += [0x36100880 | (mode == "odd"), 0x7daa1080, 0xbf880002]
+    if mode == "loop":
+        code += [0x36120883, 0xbe9e0380, 0xbe94037e if wave32 else 0xbe94047e]
+        head = len(code)
+        code += [0x877e1428 if wave32 else 0x87fe1428]
+    code += [0xe0002000 | (opcode << 18) | (0x4000 if returning else 0), 0x80040605]
+    if mode == "loop":
+        # Row y receives x+17 through x+17+(x&3), one value per trip.
+        code += [0x4a0c0c81, 0x7da4121e, 0x801e811e,
+                 0x8a147e14 if wave32 else 0x8a947e14]
+        code += [0xbf850000 | ((head-len(code)-1) & 0xffff)]
+    code += [0xbefe0428, 0xf800180f, 0x07070707, 0xbf810000]
+    if wave32:
+        masks = {0xbea8047e: 0xbea8037e, 0xbefe0428: 0xbefe0328, 0xbefe0a7e: 0xbefe097e}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
+                   user=[[3, 0, 1, 18, 8]], used=[[0x303, 0, 18, 4, 0x804]], bindings=[[6 if typed else 8, 1, 18, 18]])
+
+
+BUFFER_EXTREMA = tuple((f"buffer_extremum_{op}_{int(narrow)}_{mode}", op, narrow, mode)
+                       for op in ("smin", "umin", "smax", "umax")
+                       for narrow in (False, True) for mode in ("full", "odd", "empty", "loop"))
+
+
+TYPED_EXTREMA = tuple((f"typed_extremum_{op}_{int(narrow)}_{mode}", op, narrow, mode)
+                      for op in ("smin", "umin", "smax", "umax")
+                      for narrow in (False, True) for mode in ("full", "odd", "empty"))
+
+
+def complement_kill_program(wave32=False, empty=False):
+    # The selection's complement removes coverage. The selected arm's write
+    # survives, while the inactive lanes are sent to the null-export return.
+    code = [0xbeac047e, 0xbefe0a7e, 0xbeaa047e, 0x7e0c0f02,
+            0x360c0c80 if empty else 0x360c0c81, 0x7e10028b, 0x7d8a0c80,
+            0xbea8246a, 0x7e100297, 0x8afe7e28, 0x8aac7e2c,
+            0xbf840004, 0x87fe2c2a, 0xf800180f, 0x08080808, 0xbf810000,
+            0xbefe042c, 0xf8001890, 0, 0xbf810000]
+    if wave32:
+        masks = {0xbeac047e: 0xbeac037e, 0xbefe0a7e: 0xbefe097e,
+                 0xbeaa047e: 0xbeaa037e, 0xbea8246a: 0xbea83c6a,
+                 0x8afe7e28: 0x8a7e7e28, 0x8aac7e2c: 0x8a2c7e2c,
+                 0x87fe2c2a: 0x877e2c2a, 0xbefe042c: 0xbefe032c}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
+
+
+def aliased_saveexec_program(wave32=False, empty=False, clobber=False, intersection=False):
+    # The restore names an alias of the entry mask, rather than SAVEEXEC's
+    # destination. A scalar compare in the arm needs the whole-quad guard.
+    code = [0xbeac047e, 0xbefe0a7e, 0xbeaa047e, 0x7e0c0f02,
+            0x360c0c80 if empty else 0x360c0c81, 0x7e10028b, 0x7d8a0c80,
+            0xbea8246a, 0xbf880004, 0xbe860397, 0xbf068006,
+            0x7e100297, 0xbf800000, 0xbefe042a, 0x87fe2c7e,
+            0xf800180f, 0x08080808, 0xbf810000]
+    if intersection:
+        code[13] = 0x87fe2c2a
+    if clobber:
+        code[12] = 0xbeaa0381
+    if wave32:
+        masks = {0xbeac047e: 0xbeac037e, 0xbefe0a7e: 0xbefe097e,
+                 0xbeaa047e: 0xbeaa037e, 0xbea8246a: 0xbea83c6a,
+                 0xbefe042a: 0xbefe032a, 0x87fe2c7e: 0x877e2c7e, 0x87fe2c2a: 0x877e2c2a}
+        code = [masks.get(word, word) for word in code]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
 
 
 def selected_mask_program(condition=True, invert=False, wave32=False, empty=False):
@@ -427,7 +1920,7 @@ def guarded_quad_reference(lane, empty):
 
 def combined_vcc_reference(first, second, op, empty, firstlane):
     predicate = {"and": "a && b", "or": "a || b", "xor": "a != b", "andn": "a && !b",
-                 "select": "index ? a : b"}[op]
+                 "select": "index ? a : b", "notor": "!a || b"}[op]
     return ("cbuffer Choice : register(b500) { uint index; };\n"
             "uint4 main(float4 p : SV_Position) : SV_Target {\n"
             f"    bool a = index == {int(first)}u, b = index == {int(second)}u;\n"
@@ -550,6 +2043,41 @@ def guarded_first_lane_program(source=0x7e120297, export_value=()):
             source, 0x7e000509, 0x7e100200, 0xbefe0414, *export_value,
             0xf800180f, 0x08080808, 0xbf810000)
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102)
+
+
+def guarded_coverage_kill_program(wave32=False, empty=False, twice=False, invalid=False, joining=False):
+    position = ("SV_Position", 0, 1, 3, 0, 15, 0)
+    target = ("SV_Target", 0, 64, 1, 0, 15, 0)
+    mov = 0x300 if wave32 else 0x400
+    # The outer selection contains a CBV read and an inner discard. Its
+    # common restore intersects the saved ancestor directly with coverage.
+    code = [0xbe890380, 0xf4080004, 0xfa000000, 0xbe9c007e | mov,
+            0xbefe097e if wave32 else 0xbefe0a7e, 0xbe9e007e | mov,
+            0x7e0c0f02, 0x360c0c83, 0x7e0e0f03, 0x360e0e81,
+            0x7da40c84 if empty else 0x7da40c81,
+            0xbf880000, 0xf4200400, 0xfa000000, 0x7d840e10,
+            0xbe943c6a if wave32 else 0xbe94246a,
+            0x8a1c7e1c if wave32 else 0x8a9c7e1c, 0xbf840000,
+            0x877e1c1e if wave32 else 0x87fe1c1e]
+    common = len(code) - 1
+    code[11] |= common - 12
+    code.extend((0x7e080297, 0xbefe001c | mov, 0xf800180f, 0x04040404, 0xbf810000))
+    code[17] |= len(code) - 18
+    code.extend((0xbefe001c | mov, 0xf8001890, 0, 0xbf810000))
+    if invalid:
+        # A temporary written only inside the arm is not the entry ancestor.
+        code[common] = 0x877e1c14 if wave32 else 0x87fe1c14
+    if joining:
+        code = [*code[:10], 0xbf068080, 0xbf840000 | (common - 9), *code[10:]]
+    if twice:
+        first = [0x7e120f03, 0x36121283, 0x7da41283,
+                 0x8a1c7e1c if wave32 else 0x8a9c7e1c,
+                 0xbf840000, 0xbefe091c if wave32 else 0xbefe0a1c, 0xbe9e007e | mov, 0x7e16029f]
+        code = [*code[:5], *first, *code[6:]]
+        code[9] |= len(code) - 4 - 10
+        code[code.index(0x7e080297)] = 0x7e08030b
+    return program(0, code, [(*position[:-1], 3)], [target], enabled=0x302, wave32=wave32,
+                   user=[[3, 0, 1, 5, 8]], used=[[0x302, 0, 5, 0, 0x804]], bindings=[[2, 1, 5, 5]])
 
 
 def uniform_subset_kill_program(comparison_source=0x7e120c08, write=0x7e140297, expand=True):
@@ -907,6 +2435,7 @@ def programs(packed=False):
         rtz = (0xba800881, 3, *ps[:6], 0xd7420009, 0x02020001, 0xd742000a, 0x02020101,
                0xd75a0006, 0x042a0301, 0xd75a0005, 0x04260201, *ps[-3:])
         shaders["half_rtz"] = program(0, rtz, ps_inputs, [target], enabled=0x302)
+        shaders["half_reset"] = program(0, (0xba800881, 3, 0xba800881, 0, *ps), ps_inputs, [target], enabled=0x302)
         # Both P2 destinations start uninitialized. Take only their low halves.
         consumers = (*rtz[:2], *rtz[8:-3], 0xd7110007, 0x00020d05,
                      0xcc200008, 0x1a020d05, 0x7e0c1706, 0xf800180f, 0x06080702, 0xbf810000)
@@ -990,6 +2519,10 @@ def programs(packed=False):
                          *store[9:11], 0xbefe0414, *store[11:])
         shaders["uav_store_mask"] = program(0, guarded_store, [(*position[:-1], 3)], [(*target[:5], 1, 0)], enabled=0x302,
                                             user=SAMPLER_PIXEL_USER, used=[[0x303, 0, 0, 0, 0x10908]], bindings=[[6, 1, 0, 0]])
+        for name, narrow, mode, nsa in WIDE_TEXTURE_ATOMICS:
+            shaders[name] = texture_min_program(mode, wave32=narrow, op="umax", wide=True, nsa=nsa)
+        for name, op, dim, narrow, mode, nsa in TEXTURE_EXTREMA:
+            shaders[name] = texture_min_program(mode, wave32=narrow, op=op, dim=dim, nsa=nsa, negative=True)
         for name, mode, narrow in TEXTURE_MINS:
             shaders[name] = texture_min_program(mode, wave32=narrow)
         shaders["raw_table"] = pixel()
@@ -1024,6 +2557,12 @@ def programs(packed=False):
                 code = (*code[:-3], 0x7e040280, 0x7e060280, *code[-3:])  # only XY were loaded
             shaders[name] = program(0, code, [(*position[:-1], 1)], [target], enabled=0x102,
                                     user=PIXEL_USER, used=PIXEL_USED, bindings=PIXEL_RESOURCES)
+        for looped in (False, True):
+            shaders[f"sample_private_layout_{int(looped)}"] = private_sampler_layout_program(looped)
+        for name, narrow, mode, nsa in ARRAY_COMPARISONS:
+            shaders[name] = array_comparison_program(narrow, mode, nsa)
+        for name, dim, narrow, mode in DIMENSIONAL_SAMPLES:
+            shaders[name] = dimensional_sample_program(dim, narrow, mode)
         for name, sample in (("sample_zero", 0xf09c0108), ("sample_auto", 0xf0800108)):
             code = tuple(sample if word == 0xf09c0108 else word for word in SAMPLER_PIXEL_CODE)
             shaders[name] = program(0, code, [position], [(*target[:5], 1, 0)], enabled=2,
@@ -1035,6 +2574,8 @@ def programs(packed=False):
                 0x7e0c0d06, 0x36080081, 0x360a0281, 0x7e080d04, 0x7e0a0d05, 0x100808f0,
                 0x100a0af0, 0x060808ff, 0x3fa00000, 0x060a0aff, 0x3fa00000, 0xbf8cc07f,
                 0xf09c0118, 0x00a10704, *SAMPLER_PIXEL_CODE[sample_at + 2:])
+        for name, narrow, mode, half in UNIFORM_SAMPLES:
+            shaders[name] = uniform_sample_program(narrow, mode, half)
         shaders["sample_cube_guard"] = guarded_cube_program()
         shaders["sample_nested_cmpx"] = nested_sample_program()
         shaders["sample_nested_save"] = nested_sample_program(saveexec=True)
@@ -1413,6 +2954,9 @@ def programs(packed=False):
             user=[[3, 0, 1, 5, 8]], used=[[0x302, 0, 5, 0, 0x804]], bindings=[[2, 1, 5, 5]])
         # Some quads skip the load entirely. Inside selected quads the CBV
         # word chooses which rows to kill. All other covered lanes survive.
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"masked_cbv_nested_live_{int(narrow)}_{int(empty)}"] = nested_live_program(narrow, empty)
         for name, column in (("masked_cbv_kill", 1), ("masked_cbv_kill_empty", 4),
                              ("masked_cbv_kill_twice", 1)):
             code = [*cbv[:3], 0xbe9c047e, 0xbefe0a7e, 0xbe9e047e,
@@ -1433,6 +2977,10 @@ def programs(packed=False):
                 code[code.index(0x7e080297)] = 0x7e08030b
             shaders[name] = program(0, code, [(*position[:-1], 3)], [target], enabled=0x302,
                 user=[[3, 0, 1, 5, 8]], used=[[0x302, 0, 5, 0, 0x804]], bindings=[[2, 1, 5, 5]])
+        for narrow in (False, True):
+            for mode in ("full", "empty", "twice", "join"):
+                shaders[f"masked_cbv_covered_{int(narrow)}_{mode}"] = guarded_coverage_kill_program(
+                    narrow, empty=mode == "empty", twice=mode == "twice", joining=mode == "join")
         # Each pixel changes one bit of its row using complementary EXEC
         # masks. The color records which arm ran, the UAV records the mutation.
         atomics = (0xbe890380, 0xf4080404, 0xfa000000, 0x7e080f02, 0x7e0a0f03, 0xd51a0006, 0x02010304,
@@ -1584,6 +3132,12 @@ def programs(packed=False):
             live.extend((0xbefe0404, 0xf8001890, 0, 0xbf810000))
             shaders[name] = program(0, live, [(*position[:-1], 1)], [target], enabled=0x102)
         shaders["survivor_execz"] = survivor_execz_program()
+        shaders["survivor_wait"] = survivor_execz_program(terminal_wait=True)
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"aliased_saveexec_{int(narrow)}_{int(empty)}"] = aliased_saveexec_program(narrow, empty)
+                shaders[f"narrow_restore_{int(narrow)}_{int(empty)}"] = aliased_saveexec_program(narrow, empty, intersection=True)
+                shaders[f"complement_kill_{int(narrow)}_{int(empty)}"] = complement_kill_program(narrow, empty)
         shaders["survivor_vcc"] = survivor_execz_program(predicate=True)
         # X selects one half of the pixels. Within that half, kill even Y
         # and write 31 to the remaining lanes. The other half keeps 11.
@@ -1601,11 +3155,131 @@ def programs(packed=False):
                      0xbf880001, 0x7e120302, 0x8afe7e14, 0xbf880002, 0x7e000509,
                      0x7e100200, 0xbefe0414, 0xf800180f, 0x08080808, 0xbf810000)
         shaders["complement_first_lane"] = program(0, alternate, [(*position[:-1], 1)], [target], enabled=0x102)
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"shared_backup_{int(narrow)}_{int(empty)}"] = shared_backup_program(narrow, empty)
+        for name, narrow, sgpr, kind, bias, mode in CARRY_CHAINS:
+            shaders[name] = carry_chain_program(narrow, sgpr, kind, bias, mode)
+        for bias in (0, 24, 56):
+            shaders[f"carry_chain_1_1_add_{bias}_full_hi"] = carry_chain_program(True, True, bias=bias, clobber=True)
+        for name, op, narrow, bias, mode in PAIR_SHIFTS:
+            shaders[name] = pair_shift_program(op, narrow, bias, mode)
+        for name, kind, narrow, mode in LANE_WATERFALLS:
+            shaders[name] = lane_waterfall_program(kind, narrow, mode)
+        for name, narrow, mode in UNIFORM_BUFFERS:
+            shaders[name] = uniform_buffer_program(narrow, mode, cbv=name.startswith("uniform_cbv_"))
+        for narrow in (False, True):
+            for scalar in (False, True):
+                shaders[f"waterfall_uniform_{int(narrow)}_{int(scalar)}"] = uniform_waterfall_program(narrow, scalar)
+        for narrow in (False, True):
+            shaders[f"quad_validity_{int(narrow)}"] = shrinking_quad_validity_program(narrow)
+            shaders[f"accumulated_validity_{int(narrow)}"] = accumulated_validity_program(narrow)
+        for narrow in (False, True):
+            for leading in (False, True):
+                shaders[f"rotated_mask_{int(narrow)}_{int(leading)}"] = rotated_mask_loop_program(narrow, leading=leading)
+        for name, narrow, kind in GUARDED_CARRIES:
+            shaders[name] = guarded_carry_program(narrow, kind)
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"rotated_test_{int(narrow)}_{int(empty)}"] = rotated_predicate_loop_program(narrow, empty)
+                shaders[f"rotated_test_select_{int(narrow)}_{int(empty)}"] = rotated_predicate_loop_program(narrow, empty, condition_select=True)
+                shaders[f"rotated_test_scratch_{int(narrow)}_{int(empty)}"] = rotated_predicate_loop_program(narrow, empty, scratch_mask=True)
+                shaders[f"rotated_test_select_scratch_{int(narrow)}_{int(empty)}"] = rotated_predicate_loop_program(narrow, empty, condition_select=True, scratch_mask=True)
+                for choice, label in ((False, "off"), (True, "on")):
+                    shaders[f"rotated_test_driver_{label}_{int(narrow)}_{int(empty)}"] = rotated_predicate_loop_program(narrow, empty, driver_condition=choice)
+                shaders[f"rotated_test_covered_{int(narrow)}_{int(empty)}"] = rotated_predicate_loop_program(narrow, empty, scratch_mask=True, covered_inputs=True)
+        for name, narrow, mode in GUARDED_ROUNDING:
+            shaders[name] = guarded_rounding_program(narrow, mode)
+        for narrow in (False, True):
+            shaders[f"nested_partial_{int(narrow)}"] = nested_partial_program(narrow)
+            shaders[f"covered_alu_kill_{int(narrow)}"] = covered_alu_program(narrow, kill=True)
+            shaders[f"crossing_nested_{int(narrow)}"] = crossing_nested_program(narrow)
+            shaders[f"covered_alu_{int(narrow)}"] = covered_alu_program(narrow)
+            shaders[f"strongest_definition_{int(narrow)}"] = strongest_definition_program(narrow)
+        for narrow in (False, True):
+            for mode in ("quad", "odd", "empty"):
+                shaders[f"alias_guard_{int(narrow)}_{mode}"] = alias_guard_program(narrow, mode)
+                shaders[f"alias_first_{int(narrow)}_{mode}"] = alias_guard_program(narrow, mode, firstlane=True)
+        for narrow in (False, True):
+            for half in (False, True):
+                shaders[f"joined_validity_{int(narrow)}_{int(half)}"] = joined_validity_program(narrow, half)
+        for narrow in (False, True):
+            shaders[f"partial_mask_{int(narrow)}"] = partial_mask_restore_program(narrow)
+        for name, dim, narrow, mode, heap in DIMENSIONAL_LOADS:
+            shaders[name] = dimensional_load_program(dim, narrow, mode, heap)
+        for name, narrow, kind, mode in SDWA_COMPARES:
+            shaders[name] = sdwa_compare_program(narrow, kind, mode)
+        for name, narrow, kind in NARROW_COMPARES:
+            shaders[name] = narrow_compare_program(narrow, kind)
+        for name, narrow, mode, value in HALF_CONVERSIONS:
+            shaders[name] = half_conversion_program(narrow, mode, value)
+        for narrow in (False, True):
+            shaders[f"loop_uniform_safe_{int(narrow)}"] = loop_uniformity_program(narrow, False)
+        for name, narrow, mode in UNSKIPPED_CHAINS:
+            shaders[name] = unskipped_chain_program(narrow, mode)
+        for name, narrow, mode, targets, expand in TERMINAL_EXPORTS:
+            shaders[name] = terminal_export_program(narrow, mode, targets, expand=expand)
+        for op in ("max", "mulhi", "median"):
+            shaders["vector_limits_" + op] = vector_limits_program(op)
+        for name, op, limit in SCALAR_LIMITS:
+            shaders[name] = scalar_limits_program(op, limit)
+        for narrow in (False, True):
+            shaders[f"loop_complement_{int(narrow)}"] = loop_complement_program(narrow)
+            for rounds in (1, 3):
+                shaders[f"rotated_copy_{int(narrow)}_{rounds}"] = rotated_copy_loop_program(narrow, rounds)
         shaders["uniform_loop"] = uniform_loop_program()
+        for name, narrow, parent, child, rounds in LOOP_PARENT_PREDICATES:
+            shaders[name] = parent_predicate_program(narrow, parent, child, looped=True, rounds=rounds)
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"relative_join_{int(narrow)}_{int(empty)}"] = relative_join_program(narrow, empty)
+                shaders[f"crossing_selection_{int(narrow)}_{int(empty)}"] = crossing_selection_program(narrow, empty)
+        for name, narrow, vcc in JOINED_MASKS:
+            shaders[name] = joined_mask_program(narrow, vcc)
+        for name, narrow, mode in TYPED_BUFFER_STORES:
+            shaders[name] = typed_buffer_store_program(narrow, mode)
+        for name, channels, narrow, mode, uav in TYPED_BUFFER_READS:
+            shaders[name] = typed_buffer_read_program(channels, narrow, mode, uav)
+        for name, narrow, parent, child in PARENT_PREDICATES:
+            shaders[name] = parent_predicate_program(narrow, parent, child)
+        for guarded in (False, True):
+            shaders[f"nested_vcc_{int(guarded)}"] = nested_vcc_loop_program(guarded)
+        for name, dim, mask, mip, narrow, mode in RESOURCE_INFOS + HEAP_RESOURCE_INFOS:
+            shaders[name] = resource_info_program(dim, mask, mip, narrow, mode, heap=name.startswith("sample_heap_resinfo_"))
+        for narrow in (False, True):
+            shaders[f"sample_descriptor_loop_{int(narrow)}"] = descriptor_loop_program(narrow)
+        for name, narrow, high, after in VCC_SCRATCH:
+            shaders[name] = scalar_vcc_scratch_program(narrow, high, after)
+        for conditional in (False, True):
+            shaders[f"backward_diamond_{int(conditional)}"] = backward_diamond_program(conditional)
+            shaders[f"backward_diamond_loop_{int(conditional)}"] = backward_diamond_program(conditional, True)
+        for name, op, narrow, mode in BUFFER_EXTREMA + TYPED_EXTREMA:
+            shaders[name] = buffer_extremum_program(op, narrow, mode, typed=name.startswith("typed_"))
+        for narrow in (False, True):
+            shaders[f"subset_restore_{int(narrow)}"] = subset_restore_program(narrow)
+        for name, narrow, empty in REMAINING_MASK_LOOPS:
+            shaders[name] = remaining_mask_loop_program(narrow, empty)
+        for mode in range(4):
+            shaders[f"raster_pack_{mode}"] = raster_byte_pack_program(mode)
+        shaders["wave32_scalar_hi"] = wave32_scalar_hi_program()
+        for name, narrow, rounds, guarded, empty in MASKED_SCALAR_LOOPS:
+            shaders[name] = masked_scalar_loop_program(narrow, rounds, guarded, empty)
+        for name, narrow, limit, form in SHRINKING_LOOPS:
+            shaders[name] = shrinking_exec_loop_program(narrow, limit, form=form)
+        for name, narrow, empty, outer, inner in NESTED_COUNTED_LOOPS:
+            shaders[name] = nested_counted_loop_program(narrow, empty, outer, inner)
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"mask_difference_{int(narrow)}_{int(empty)}"] = mask_difference_program(narrow, empty)
+        for narrow in (False, True):
+            for update in (False, True):
+                shaders[f"predicate_loop_{int(narrow)}_{int(update)}"] = predicate_loop_program(narrow, update)
+        for name, rounds, narrow, empty in SELECTED_COUNTED_LOOPS:
+            shaders[name] = selected_counted_loop_program(rounds, narrow, empty)
         for name, rounds, scc1, full, explicit in COUNTED_LOOPS:
             shaders[name] = counted_loop_program(rounds, scc1, full, explicit_exec=explicit)
-        for name, kind, full, explicit in COUNTED_RESOURCE_LOOPS:
-            shaders[name] = counted_resource_loop_program(kind, full, explicit_exec=explicit)
+        for name, kind, full, explicit in COUNTED_RESOURCE_LOOPS + VCC_RESOURCE_LOOPS:
+            shaders[name] = counted_resource_loop_program(kind, full, explicit_exec=explicit, vcc=name.endswith("_vcc"))
         shaders["guarded_first_lane"] = guarded_first_lane_program()
         shaders["signed_minmax"] = signed_minmax_program()
         shaders["guarded_scalar"] = guarded_scalar_program()
@@ -1732,6 +3406,537 @@ def draw(args, layout):
             unsigned = trial / (name + ".dxil")
             subprocess.run([args.emitter, source, "--dxil-out", unsigned], check=True)
             subprocess.run([args.dxv, unsigned, "-o", trial / (name + ".cso")], check=True)
+            if name.startswith("loop_parent_predicate_"):
+                _, _, _, _, parent, child, rounds = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                condition = "false" if int(parent) or int(child) else "selected && (uint(p.x)&4) && (uint(p.y)&1)"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main(float4 p:SV_Position):SV_Target{{uint value=11+(({condition})?{rounds}*3u:0);return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("joined_mask_"):
+                _, _, _, vcc = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                condition = "selected ? selected==1 : selected==2" if int(vcc) else "selected ? (x&1)!=0 : (x&2)!=0"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main(float4 p:SV_Position):SV_Target{{uint x=uint(p.x);uint value=({condition})?23:11;return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("typed_store_"):
+                mode = name.rsplit("_", 1)[1]
+                condition = {"full": "true", "odd": "(i&1)!=0", "empty": "false", "zero": "i==17"}[mode]
+                index = "0" if mode == "zero" else "i"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("RWBuffer<float4> data:register(u3,space2);"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{uint i=16*uint(p.y)+uint(p.x);"
+                                     f"float4 v=float4(p.xy,1,2);if({condition})data[{index}]=v;return asuint(v);" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("typed_read_"):
+                _, _, kind, channels, _, mode = name.split("_")
+                channels = int(channels)
+                reference = trial / (name + "_reference.hlsl")
+                resource = "RWBuffer<float4> data:register(u3,space2);" if kind == "uav" else "Buffer<float4> data:register(t3,space2);"
+                index = "0" if mode.startswith("zero") else "x&1"
+                selected_mode = mode.removeprefix("zero") or "full"
+                condition = {"full": "true", "odd": "(x&1)!=0", "empty": "false"}[selected_mode]
+                assignments = ''.join(f"value[{k}]=asuint(loaded[{k}]);" for k in range(channels))
+                reference.write_text(resource + "uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);uint4 value=11;"
+                                     f"if({condition}){{float4 loaded=data[{index}];{assignments}}}return value;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("parent_predicate_"):
+                _, _, _, parent, child = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                condition = "false" if int(parent) or int(child) else "selected && (uint(p.x)&4) && (uint(p.y)&1)"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main(float4 p:SV_Position):SV_Target{{uint value={condition}?23:11;return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("nested_vcc_"):
+                reference = trial / (name + "_reference.hlsl")
+                value = "selected?6u:0u" if name.endswith("_1") else "6u"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main():SV_Target{{uint value={value};return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            resource_infos = {name: (dim, mask, mip, mode) for name, dim, mask, mip, _, mode in RESOURCE_INFOS + HEAP_RESOURCE_INFOS}
+            if name in resource_infos:
+                dim, mask, mip, mode = resource_infos[name]
+                fields = [f"d.x", "d.y"] + (["d.z"] if dim == 5 else [])
+                fields = [field for k, field in enumerate(fields) if mask & (1 << k)] + (["mips"] if mask & 8 else [])
+                values = fields + ["11u"] * (4 - len(fields))
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                texture_type = "Texture2DArray<float>" if dim == 5 else "Texture2D<float>"
+                dimensions = "d.x,d.y,d.z,mips" if dim == 5 else "d.x,d.y,mips"
+                reference = trial / (name + "_reference.hlsl")
+                heap = name.startswith("sample_heap_resinfo_")
+                declaration = "cbuffer Choice:register(b500){uint selected;}" if heap else f"{texture_type} image:register(t0,space1);"
+                access = f"{texture_type} image=ResourceDescriptorHeap[selected];" if heap else ""
+                reference.write_text(declaration
+                                     + "uint4 main(float4 p:SV_Position):SV_Target{uint3 d;uint mips;" + access
+                                     + f"image.GetDimensions({mip}u,{dimensions});"
+                                     f"return {condition}?uint4({','.join(values)}):uint4(11,11,11,11);" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_descriptor_loop_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint main():SV_Target{return asuint(4.5f);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("vcc_scratch_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     "uint4 main():SV_Target {uint value=selected+63;return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("backward_diamond_"):
+                reference = trial / (name + "_reference.hlsl")
+                increment = 3 if name.startswith("backward_diamond_loop_") else 0
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main():SV_Target {{uint value=(selected?30:38)+{increment};return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("subset_restore_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     "uint value=(x&3)==1?23:11;return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("buffer_extremum_", "typed_extremum_")):
+                _, _, op, _, mode = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                word_type = "int" if op.startswith("s") else "uint"
+                function = "InterlockedMin" if op.endswith("min") else "InterlockedMax"
+                condition = {"full": "true", "odd": "(x&1)!=0", "empty": "false", "loop": "true"}[mode]
+                typed = name.startswith("typed_")
+                resource = "RWBuffer<uint>" if typed else f"RWStructuredBuffer<{word_type}>"
+                update = f"{function}(rows[y],{word_type}(x+17));"
+                if mode == "loop":
+                    update = f"for(uint i=0;i<=(x&3);++i){{{function}(rows[y],{word_type}(x+17+i));}}"
+                if typed and op.startswith("s"):
+                    operation = "min" if op.endswith("min") else "max"
+                    update = ("uint old=rows[y];[allow_uav_condition]while(true){uint seen;"
+                              f"uint desired=asuint({operation}(asint(old),int(x+17)));"
+                              "InterlockedCompareExchange(rows[y],old,desired,seen);if(seen==old)break;old=seen;}")
+                reference.write_text(f"{resource} rows:register(u18,space1);"
+                                     "uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x),y=uint(p.y);"
+                                     f"if({condition}){{{update}}}"
+                                     "return uint4(23,23,23,23);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("carry_chain_"):
+                _, _, _, _, _, bias, mode = name.removesuffix("_hi").split("_")
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint amount=(uint(p.x)+{bias})&63;uint64_t value=1ull<<amount;"
+                                     f"if({condition})value-=1;uint2 words=uint2(uint(value),uint(value>>32));return words.xyxy;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("pair_shift_"):
+                _, _, op, narrow, bias, mode = name.split("_")
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                operation = "input<<amount" if op == "left" else "uint64_t(int64_t(input)>>amount)" if op == "arith" else "input>>amount"
+                old = "uint2(0x12345678,0x89abcdef)" if narrow == "1" else "uint2(11,13)"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint64_t input=0x89abcdef12345678ull;"
+                                     f"uint amount=(uint(p.x)+{bias})&63;uint64_t shifted={operation};"
+                                     f"uint2 words=({condition})?uint2(uint(shifted),uint(shifted>>32)):{old};"
+                                     "return words.xyxy;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("waterfall_lane_", "sample_waterfall_lane_", "sample_heap_waterfall_lane_")):
+                kind, _, mode = name.split("_")[-3:]
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                if kind == "heapimplicit" and mode == "full":
+                    condition = "(uint(p.y)&1)!=0"
+                declaration = "cbuffer C:register(b5,space1){uint4 data;}" if kind == "cbv" else "Texture2D<float> tex:register(t0,space1);SamplerState s:register(s0);" if kind in ("sample", "implicit") else ""
+                result = "11+data[index]" if kind == "cbv" else "asuint(tex.SampleLevel(s,float2(.125+.25*index,.5),0))" if kind == "sample" else "1" if kind == "reset" else "11+7*index"
+                if kind in ("heap", "heapimplicit"):
+                    declaration = "SamplerState s:register(s0);"
+                    result = "asuint(tex.SampleLevel(s,float2(.375,.5),0))"
+                if kind in ("implicit", "heapimplicit"):
+                    result = "asuint(tex.SampleGrad(s,float2(p.x,.5),float2(1,0),float2(0,0)))"
+                reference = trial / (name + "_reference.hlsl")
+                index_setup = "uint index=uint(p.x)&1;Texture2D<float> tex=ResourceDescriptorHeap[NonUniformResourceIndex(index)];" if kind in ("heap", "heapimplicit") else "uint index=uint(p.x)&3;"
+                reference.write_text(declaration + "uint4 main(float4 p:SV_Position):SV_Target{" + index_setup +
+                                     f"uint value=({condition})?({result}):11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_private_layout_"):
+                reference = trial / (name + "_reference.hlsl")
+                increment = 3 if name.endswith("_1") else 0
+                reference.write_text("Texture2D<float> tex:register(t0,space1);"
+                                     "SamplerState linearState:register(s1,space32765);SamplerState pointState:register(s0,space32765);"
+                                     "cbuffer C:register(b500){uint selected;}"
+                                     "uint4 main():SV_Target{uint a=asuint(tex.SampleLevel(linearState,float2(.375,.5),0));"
+                                     f"uint b=(selected?11:asuint(tex.SampleLevel(pointState,float2(.375,.5),0)))+{increment};"
+                                     "return uint4(a,b,a,b);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("sample_load_", "sample_heap_load_")):
+                heap = name.startswith("sample_heap_")
+                kind, _, mode = name.split("_")[-3:]
+                dimension = 1 if kind == "line" else 3
+                declaration = "cbuffer C:register(b500){uint selected;}" if heap else f"Texture{dimension}D<float> tex:register(t0,space1);"
+                resource = f"Texture{dimension}D<float> tex=ResourceDescriptorHeap[selected];" if heap else ""
+                location = "int2(x&1,0)" if dimension == 1 else "int4(x&1,y&1,(x>>1)&1,0)"
+                condition = {"full": "true", "odd": "(x&1)!=0", "empty": "false"}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(declaration + "uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x),y=uint(p.y);" + resource +
+                                     f"uint value=({condition})?asuint(tex.Load({location})):11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("sample_line_", "sample_volume_")):
+                _, kind, _, mode = name.split("_")
+                dimension = 1 if kind == "line" else 3
+                coord = ".375" if kind == "line" else "float3(.375,.5,.75)"
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(f"Texture{dimension}D<float> tex:register(t0,space1);SamplerState s:register(s0);"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value={condition}?asuint(tex.SampleLevel(s,{coord},0)):11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("waterfall_uniform_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer C:register(b500){uint selected;}"
+                                     "uint4 main():SV_Target{return uint4(18,1,selected,18);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("quad_validity_", "accumulated_validity_")):
+                reference = trial / (name + "_reference.hlsl")
+                body = "if((uint(p.x)&1)!=0||(uint(p.x)&4)!=0)discard;return uint4(23,23,23,23);" if name.startswith("quad_validity_") else "if((uint(p.x)&1)==0)discard;uint value=(uint(p.y)&1)?23:31;return value.xxxx;"
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{" + body + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("nested_partial_", "strongest_definition_", "covered_alu_")):
+                result = "(x&4)?asuint(p.x):(x&1)?31:11" if name.startswith("nested_partial_") else "((x&4)&&(x&1))?asuint(p.x):11"
+                discard = "if(x<7)discard;" if name.startswith("covered_alu_kill_") else ""
+                if name.startswith("covered_alu_"):
+                    result = "uint(2*p.x)"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);"
+                                     f"{discard}uint value={result};return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_array_compare_"):
+                mode = name.split("_")[-2]
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("Texture2DArray<float> t:register(t0,space1);SamplerComparisonState s:register(s0);"
+                                     "cbuffer C:register(b500){uint selected;}"
+                                     "uint main(float4 p:SV_Position):SV_Target{uint value=7;"
+                                     f"if({condition})value=asuint(t.SampleCmpLevelZero(s,float3(.5,.5,selected),.25));"
+                                     "return value;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("carry_guard_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     "uint value=(uint(p.x)&4)?23:11;return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("rotated_test_"):
+                empty = bool(int(name.rsplit("_", 1)[1]))
+                reference = trial / (name + "_reference.hlsl")
+                result = "0" if empty or "_driver_off_" in name else "x*(x&3)"
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);"
+                                     f"uint value={result};return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("round_guard_"):
+                mode = name.rsplit("_", 1)[1]
+                condition = "(x&4)&&(x&1)" if mode == "odd" else "(x&4)" if mode == "quad" else "false"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);"
+                                     f"uint value=({condition})?0x3f802000:11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("alias_guard_", "alias_first_")):
+                _, _, _, mode = name.split("_")
+                mask = {"quad": 4, "odd": 1, "empty": 0}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value=(uint(p.x)&{mask})?23:11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("joined_validity_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer C:register(b500){uint selected;}"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{"
+                                     "uint mask=selected?1:2;uint value=(uint(p.x)&mask)?asuint(p.x):11;return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("partial_mask_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     "uint value=(uint(p.x)&4)?asuint(f16tof32(f32tof16(p.x))):11;return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("rotated_mask_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     "uint x=uint(p.x),value=x*((x&3)+1);return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sdwa_compare_"):
+                _, _, _, kind, mode = name.split("_")
+                condition = "(uint(p.x)&3)<2" if kind in ("select", "signed") else "(uint(p.x)&3)==2"
+                active = "false" if mode == "empty" else "(uint(p.x)&1)!=0" if mode == "odd" else "true"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value=({active})&&({condition})?23:11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("narrow_compare_"):
+                reference = trial / (name + "_reference.hlsl")
+                condition = "uint(p.x)!=0" if name.endswith("pair") else ".5<f16tof32(f32tof16(p.x))"
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value=({condition})?23:11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("half_convert_"):
+                _, _, _, mode, literal = name.split("_")
+                expression = f"asuint(f16tof32(f32tof16(asfloat({literal}u))))"
+                result = expression + ".xxxx" if mode in ("low", "move") else f"uint4({expression},asuint(2.5),f32tof16(asfloat({literal}u))|(f32tof16(2.5)<<16),asuint(2.5))"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(f"uint4 main(float4 p:SV_Position):SV_Target{{return {result};}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("loop_uniform_safe_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{return uint4(12,12,12,12);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("unskipped_chain_"):
+                mode = "_".join(name.split("_")[3:])
+                first = "false" if mode == "first_empty" else "(uint(p.x)&4)!=0"
+                second = "false" if mode == "second_empty" else "(uint(p.y)&1)!=0"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value=({first})?(({second})?31:23):11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("terminal_export_"):
+                _, _, target_text, _, expanded, mode = name.split("_")
+                targets = int(target_text)
+                condition = {"full": "true", "odd": "true" if expanded == "1" else "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                fields = ";".join(f"uint4 c{k}:SV_Target{k}" for k in range(targets))
+                stores = "".join(f"o.c{k}=uint4({value},{value},{value},{value});" for k, value in enumerate((23, 31, 47)[:targets]))
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(f"struct Out{{{fields};}};Out main(float4 p:SV_Position){{"
+                                     f"if(!({condition}))discard;Out o;{stores}return o;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("masked_cbv_nested_live_"):
+                reference = trial / (name + "_reference.hlsl")
+                condition = "false" if name.endswith("_1") else "(uint(p.x)&3)==1"
+                reference.write_text("cbuffer Constants:register(b5,space1){uint4 data;}"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{uint value=11;"
+                                     f"if({condition}){{if((uint(p.y)&1)==data.x)discard;value=31;}}"
+                                     "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("shared_backup_"):
+                reference = trial / (name + "_reference.hlsl")
+                value = "11u" if name.endswith("_1") else "selected?((uint(p.x)&4)?23:11):((uint(p.y)&1)?31:11)"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main(float4 p:SV_Position):SV_Target{{uint value={value};return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("uniform_buffer_", "uniform_cbv_")):
+                reference = trial / (name + "_reference.hlsl")
+                mode = name.rsplit("_", 1)[1]
+                condition = {"full": "true", "odd": "(uint(p.x)&4)!=0", "empty": "false"}[mode]
+                declaration = "cbuffer C:register(b5,space1){uint4 data;}" if name.startswith("uniform_cbv_") else "ByteAddressBuffer data:register(t3,space2);"
+                load = "data.z" if name.startswith("uniform_cbv_") else "data.Load(8)"
+                reference.write_text(declaration +
+                                     "uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value={condition}?{load}:11;return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("vector_limits_"):
+                op = name.split("_")[-1]
+                value = {"max": "max(a,b)", "mulhi": "uint((int64_t(asint(a))*int64_t(asint(b)))>>32)",
+                         "median": "max(min(a,b),min(max(a,b),c))"}[op]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint a=0x80000000|uint(p.x),"
+                                     "b=0x40000003,c=0xfffffffe;" + f"uint v={value};return v.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("scalar_limits_"):
+                _, _, op, limit_text = name.split("_")
+                limit = int(limit_text)
+                signed = op.startswith("i")
+                compare = "<" if op.endswith("min") else ">"
+                left, right = ("asint(selected)", f"asint({limit}u)") if signed else ("selected", f"{limit}u")
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main():SV_Target{{bool pick={left}{compare}{right};"
+                                     f"return uint4(pick?selected:{limit}u,pick?23:11,selected,{limit}u);}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_uniform_"):
+                reference = trial / (name + "_reference.hlsl")
+                mode = name.rsplit("_", 1)[1]
+                condition = {"full": "true", "odd": "(uint(p.x)&4)!=0", "empty": "false"}[mode]
+                reference.write_text("Texture2D<float> image:register(t0,space1);SamplerState sampler0:register(s0);"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint value={condition}?asuint(image.SampleLevel(sampler0,float2(.375f,.5f),0)):11;"
+                                     "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("crossing_selection_", "crossing_nested_")):
+                reference = trial / (name + "_reference.hlsl")
+                value = "selected?11:12" if name.endswith("_1") else "selected?((uint(p.x)&4)?24:11):12"
+                if name.startswith("crossing_nested_"):
+                    value = "(uint(p.x)&2)?((uint(p.x)&1)?23:selected?((uint(p.y)&1)?31:47):11):11"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main(float4 p:SV_Position):SV_Target{{uint value={value};return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("relative_join_"):
+                reference = trial / (name + "_reference.hlsl")
+                condition = "false" if name.endswith("_1") else "selected && (uint(p.x)&4)"
+                reference.write_text("cbuffer Choice:register(b500){uint selected;}"
+                                     f"uint4 main(float4 p:SV_Position):SV_Target{{uint value={condition}?23:11;return value.xxxx;}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("masked_cbv_covered_"):
+                reference = trial / (name + "_reference.hlsl")
+                condition = "false" if name.endswith("empty") else "(x&3)==1 && (y&1)==data.x"
+                prior = "if((y&3)==3)discard;" if name.endswith("twice") else ""
+                value = 31 if name.endswith("twice") else 23
+                reference.write_text("cbuffer Constants:register(b5,space1){uint4 data;}"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x),y=uint(p.y);"
+                                     + prior + f"if({condition})discard;return uint4({value},{value},{value},{value});" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("complement_kill_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     + ("discard;" if name.endswith("_1") else "if(!(x&1))discard;")
+                                     + "return uint4(23,23,23,23);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("aliased_saveexec_", "narrow_restore_")):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     + ("uint value=11;" if name.endswith("_1") else "uint value=(x&1)?23:11;")
+                                     + "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("remaining_mask_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {"
+                                     + ("return uint4(0,0,0,0);}" if name.endswith("_1") else "uint x=uint(p.x);return x.xxxx;}"))
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("raster_pack_") or name == "wave32_scalar_hi":
+                reference = trial / (name + "_reference.hlsl")
+                if name == "wave32_scalar_hi":
+                    reference.write_text("cbuffer Input:register(b500){uint selected;}"
+                                         "uint4 main():SV_Target {uint n=(selected+31)&31;"
+                                         "uint mask=n?((1u<<n)-1):0;uint high=selected+63;"
+                                         "return uint4(mask,high,mask,high);}")
+                else:
+                    mode = int(name.rsplit("_", 1)[-1])
+                    value = ("p.x", "p.x*32", "-p.x", "asfloat(0x7fc12345)")[mode]
+                    reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {"
+                                         f"float value={value};uint byteValue=isnan(value)?0:uint(clamp(round(value),0,255));"
+                                         "uint shift=8*(uint(p.x)&3);uint word=(0xdeadbeef&~(255u<<shift))|(byteValue<<shift);"
+                                         "return word.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("masked_scalar_"):
+                _, _, _, rounds, _, empty = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     f"uint value=11+({'false' if int(empty) else '(x&1)!=0'}?{rounds}*x:0);"
+                                     "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("nested_counted_"):
+                _, _, _, empty, outer, inner = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     f"uint value=11+({'false' if int(empty) else '(x&1)!=0'}?{outer}*{inner}*x:0);"
+                                     "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("shrinking_loop_"):
+                reference = trial / (name + "_reference.hlsl")
+                limit = name.rsplit("_", 1)[-1]
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     f"uint n=x&{limit};" + ("n-=uint(n>=2);" if "_branch_" in name else "")
+                                     + "uint value=x*n;return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("mask_difference_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     + ("uint value=11;" if name.endswith("_1") else "uint value=((x&5)==5)?23:11;")
+                                     + "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("loop_complement_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);"
+                                     "uint value=3*((x&1)?x:23);return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("rotated_copy_"):
+                rounds = int(name.rsplit("_", 1)[1])
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);"
+                                     f"return uint4(7+{rounds}*x,7+{rounds-1}*x,7+{rounds}*x,{rounds});" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("predicate_loop_"):
+                update = name.endswith("_1")
+                reference = trial / (name + "_reference.hlsl")
+                factor = "((x&1)?1:2)" if update else "((x&1)?3:0)"
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     f"uint value=x*{factor};return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("selected_counted_"):
+                _, _, narrow, empty, rounds = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
+                                     f"uint value=11+({'false' if int(empty) else '(x&1)!=0'}?{rounds}*x:0);"
+                                     "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("uav_wide_"):
+                _, _, _, mode, _ = name.split("_")
+                condition = {"full": "true", "mask": "(x&1)!=0", "empty": "false"}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("RWTexture2D<uint64_t> image:register(u0,space1);"
+                                     "uint main(float4 p:SV_Position):SV_Target{uint x=uint(p.x),y=uint(p.y);"
+                                     "uint64_t value=(uint64_t(x&3)<<32)|uint64_t(x-8u);"
+                                     f"if({condition})InterlockedMax(image[uint2(x,y)],value);return asuint(p.x);" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("uav_extremum_"):
+                _, _, op, dim, _, mode, _ = name.split("_")
+                reference = trial / (name + "_reference.hlsl")
+                texture_type = "RWTexture3D<uint>" if dim == "2" else "RWTexture2D<uint>"
+                coordinate_type = "uint3" if dim == "2" else "uint2"
+                coordinates = "x,y,x&1u" if dim == "2" else "x,y"
+                condition = {"full": "true", "mask": "(x&1)!=0", "empty": "false"}[mode]
+                operation = "min" if op.endswith("min") else "max"
+                desired = "old|(x-8u)" if op == "or" else f"asuint({operation}(asint(old),int(x)-8))" if op.startswith("s") else f"{operation}(old,x-8u)"
+                reference.write_text(f"{texture_type} image:register(u0,space1);"
+                                     "uint main(float4 p:SV_Position):SV_Target{uint x=uint(p.x),y=uint(p.y);"
+                                     f"{coordinate_type} at={coordinate_type}({coordinates});"
+                                     f"if({condition}){{uint old=image[at];[allow_uav_condition]while(true){{"
+                                     f"uint seen;uint desired={desired};InterlockedCompareExchange(image[at],old,desired,seen);"
+                                     "if(seen==old)break;old=seen;}}return asuint(p.x);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
             if name.startswith("uav_atomic_"):
                 reference = trial / (name + "_reference.hlsl")
                 condition = ("true" if "_full_" in name else "(uint(p.x)&1)!=0" if "_mask_" in name or "_primitive_" in name
@@ -1890,9 +4095,91 @@ Out main(uint id : SV_VertexID) {
                         raise ValueError(f"{name}{suffix} heap sampler differs from CPU")
                     words += len(actual)
             return words, max_error, depth_pixels, stencil_export
+        if layout == "sampling":
+            for name, narrow, mode, nsa in ARRAY_COMPARISONS:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
+                    reference = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes())]
+                    sampled = 0x3f400000 if clipped else 0x3f800000
+                    expected = [(sampled if mode == "full" or mode == "odd" and x & 1 else 7)
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else 17
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or actual != expected:
+                        raise ValueError(f"{name}{suffix} array depth comparison differs from CPU or DXC")
+                    words += 2 * len(actual)
+            for name, dim, _, mode, heap in DIMENSIONAL_LOADS:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            loaded = 1 if heap and clipped else 2 * (x & 1) + (2 * (y & 1) + 8 * ((x >> 1) & 1) if dim == 2 else 0)
+                            number = struct.unpack("<I", struct.pack("<f", loaded))[0] if mode == "full" or mode == "odd" and x & 1 else 11
+                            expected.append((number,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} dimensional load differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+        for name, kind, _, mode in LANE_WATERFALLS:
+            if layout != ("sampling" if kind in ("sample", "heap", "implicit", "heapimplicit") else "ordinary"):
+                continue
+            for clipped in (False, True):
+                suffix = "_clipped.bin" if clipped else "_full.bin"
+                actual = (trial / (name + suffix)).read_bytes()
+                reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                expected = []
+                for y in range(16):
+                    for x in range(16):
+                        index = x & (1 if kind in ("heap", "heapimplicit") else 3)
+                        number = (0x3f800000 if index == 0 else 0x3fc00000) if kind == "heap" else 12 + index if kind == "cbv" else (0x3f800000, 0x3fc00000, 0x40200000, 0x40400000)[index] if kind == "sample" else 1 if kind == "reset" else 11 + 7 * index
+                        if kind in ("implicit", "heapimplicit"):
+                            number = 0x3f800000 if kind == "heapimplicit" and index == 0 else 0x41100000
+                        number = number if mode == "full" or mode == "odd" and x & 1 else 11
+                        if kind == "heapimplicit" and mode == "full" and not y & 1:
+                            number = 11
+                        expected.append((number,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                    raise ValueError(f"{name}{suffix} independent waterfall differs from CPU or DXC")
+                words += 2 * len(actual) // 4
+        if layout == "sampling":
+            for looped in (False, True):
+                name = f"sample_private_layout_{int(looped)}"
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    second = (0x40000000 if clipped else 11) + 3 * int(looped)
+                    expected = [(0x3fc00000, second) * 2
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} relocated sampler differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            for name, dim, _, mode in DIMENSIONAL_SAMPLES:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [((0x3f000000 if dim == 0 else 0x41180000) if mode == "full" or mode == "odd" and x & 1 else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} dimensional sample differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
         if sampling:
             for clipped in (False, True):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
+                for name, _, mode, _ in UNIFORM_SAMPLES:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [((0x3fc00000 if mode == "full" or mode == "odd" and x & 4 else 11),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} uniform sample differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
                 levels = [p[:2] for p in struct.iter_unpack("<4I", (trial / ("sample_lod" + suffix)).read_bytes())]
                 expected_levels = [(0, 0xbf800000) if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29)
                                    for y in range(16) for x in range(16)]
@@ -1950,7 +4237,30 @@ Out main(uint id : SV_VertexID) {
                     if actual != expected_nested:
                         raise ValueError(f"{name}{suffix} nested sample or inactive pixel mismatch")
                     words += len(actual)
-                for name, kind, _, _ in COUNTED_RESOURCE_LOOPS:
+                for name, dim, mask, mip, _, mode in RESOURCE_INFOS + HEAP_RESOURCE_INFOS:
+                    heap_small = name.startswith("sample_heap_resinfo_") and clipped
+                    dimensions = [1 if heap_small else 2 >> mip] * 2 + ([2] if dim == 5 else [])
+                    fields = [value for k, value in enumerate(dimensions) if mask & (1 << k)] + ([1 if heap_small else 2] if mask & 8 else [])
+                    fields += [11] * (4 - len(fields))
+                    expected = [tuple(fields) if (mode == "full" or mode == "odd" and x & 1)
+                                and (not clipped or 3 <= x < 11 and 3 <= y < 11)
+                                else (11,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17,29,43,71)
+                                for y in range(16) for x in range(16)]
+                    actual = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} resource query differs from CPU or DXC")
+                    words += 4 * len(actual)
+                for narrow in (False, True):
+                    name = f"sample_descriptor_loop_{int(narrow)}"
+                    actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
+                    expected = [0x40900000 if not clipped or 3 <= x < 11 and 3 <= y < 11 else 17
+                                for y in range(16) for x in range(16)]
+                    reference = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes())]
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} descriptor loop differs from CPU or DXC")
+                    words += len(actual)
+                for name, kind, _, _ in COUNTED_RESOURCE_LOOPS + VCC_RESOURCE_LOOPS:
                     if kind == "cbv":
                         continue
                     actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
@@ -2002,7 +4312,7 @@ Out main(uint id : SV_VertexID) {
                         raise ValueError(f"{name}{suffix} unexpected sampled texture value")
                     words += len(expected)
             return words, max_error, depth_pixels, stencil_export
-        for name in (("copy", "inplace", "half_delta", "half_rtz", "half_consumers") if packed else ("copy", "inplace", "interleaved", "interleaved_reference", "fetched", "merged_fetched")):
+        for name in (("copy", "inplace", "half_delta", "half_rtz", "half_reset", "half_consumers") if packed else ("copy", "inplace", "interleaved", "interleaved_reference", "fetched", "merged_fetched")):
             for clipped in (False, True):
                 path = trial / (name + ("_clipped.bin" if clipped else "_full.bin"))
                 data = path.read_bytes()
@@ -2023,7 +4333,7 @@ Out main(uint id : SV_VertexID) {
                             u, v = px / 16, 1 - py / 8
                             if packed:
                                 high = 1 + (v + 1) * 5 / 1024
-                                if name in ("half_delta", "half_rtz", "half_consumers"):
+                                if name in ("half_delta", "half_rtz", "half_reset", "half_consumers"):
                                     high = 1 - (v + 1) * 4.0078125 / 4
                                 halves = struct.pack("<2e", 1 + u, high)
                                 lo, hi = struct.unpack("<2H", halves)
@@ -2034,7 +4344,7 @@ Out main(uint id : SV_VertexID) {
                                     expected = struct.pack("<fI2f", px, lo | (hi << 16), a * b, b)
                                     errors = [0.0]
                                     exact = actual == expected
-                                elif name in ("copy", "half_delta", "half_rtz"):
+                                elif name in ("copy", "half_delta", "half_rtz", "half_reset"):
                                     expected = struct.pack("<2f2I", px, u, 0xabcd0000 | lo, 0x12340000 | hi)
                                     got_u, = struct.unpack_from("<f", actual, 4)
                                     errors = [abs(got_u - u)]
@@ -2111,6 +4421,19 @@ Out main(uint id : SV_VertexID) {
                     if pixels != expected:
                         raise ValueError(f"{name}{suffix} guarded survivor mask mismatch")
                     words += 4 * len(expected)
+                for narrow in (False, True):
+                    for mode in ("full", "empty", "twice", "join"):
+                        name = f"masked_cbv_covered_{int(narrow)}_{mode}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [((31 if mode == "twice" else 23),) * 4
+                                    if (not clipped or 3 <= x < 11 and 3 <= y < 11)
+                                    and (mode != "twice" or y % 4 != 3)
+                                    and (mode == "empty" or x % 4 != 1 or y % 2 == 0) else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} covered discard differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
                 pixels = list(struct.iter_unpack("<IfII", (trial / ("packed_byte" + suffix)).read_bytes()))
                 clear = struct.unpack("<IfII", struct.pack("<4I", 17, 29, 43, 71))
                 expected = [(x & 11, float(x), x, x << 24)
@@ -2142,6 +4465,171 @@ Out main(uint id : SV_VertexID) {
                 if pixels != expected:
                     raise ValueError("per-pixel CBV load across rows differs from its addressed words")
                 words += len(pixels) // 4
+        if layout == "ordinary":
+            for name, narrow, kind in GUARDED_CARRIES:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [((23 if x & 4 else 11),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} guarded carry differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            for narrow in (False, True):
+                for empty in (False, True):
+                    for family in ("rotated_test", "rotated_test_select", "rotated_test_scratch", "rotated_test_select_scratch", "rotated_test_covered", "rotated_test_driver_off", "rotated_test_driver_on"):
+                        name = f"{family}_{int(narrow)}_{int(empty)}"
+                        for clipped in (False, True):
+                            suffix = "_clipped.bin" if clipped else "_full.bin"
+                            actual = (trial / (name + suffix)).read_bytes()
+                            reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                            expected = [((0 if empty or family == "rotated_test_driver_off" else x*(x&3)),) * 4
+                                        if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                        for y in range(16) for x in range(16)]
+                            if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                                raise ValueError(f"{name}{suffix} rotated loop differs from CPU or DXC")
+                            words += 2 * len(actual) // 4
+            for name, narrow, mode in GUARDED_ROUNDING:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [((0x3f802000 if x & 4 and (x & 1 if mode == "odd" else mode == "quad") else 11),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} guarded rounding differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            for family in ("nested_partial", "strongest_definition", "covered_alu", "covered_alu_kill", "crossing_nested"):
+                for narrow in (False, True):
+                    name = f"{family}_{int(narrow)}"
+                    for clipped in (False, True):
+                        suffix = "_clipped.bin" if clipped else "_full.bin"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = []
+                        for y in range(16):
+                            for x in range(16):
+                                selected = bool(x & 4) if family == "nested_partial" else bool(x & 4 and x & 1)
+                                number = struct.unpack("<I", struct.pack("<f", x + .5))[0] if selected else 31 if family == "nested_partial" and x & 1 else 11
+                                if family.startswith("covered_alu"):
+                                    number = 2*x + 1
+                                if family == "crossing_nested":
+                                    number = (23 if x & 1 else 11 if clipped else 31 if y & 1 else 47) if x & 2 else 11
+                                visible = (not clipped or 3 <= x < 11 and 3 <= y < 11) and (family != "covered_alu_kill" or x >= 7)
+                                expected.append((number,) * 4 if visible else (17, 29, 43, 71))
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} partial-word definitions differ from CPU or DXC")
+                        words += 2 * len(actual) // 4
+            for narrow in (False, True):
+                for mode in ("quad", "odd", "empty"):
+                    for family in ("alias_guard", "alias_first"):
+                        name = f"{family}_{int(narrow)}_{mode}"
+                        mask = {"quad": 4, "odd": 1, "empty": 0}[mode]
+                        for clipped in (False, True):
+                            suffix = "_clipped.bin" if clipped else "_full.bin"
+                            actual = (trial / (name + suffix)).read_bytes()
+                            reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                            expected = [((23 if x & mask else 11),) * 4
+                                        if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                        for y in range(16) for x in range(16)]
+                            if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                                raise ValueError(f"{name}{suffix} entry alias guard differs from CPU or DXC")
+                            words += 2 * len(actual) // 4
+            for narrow in (False, True):
+                for half in (False, True):
+                    name = f"joined_validity_{int(narrow)}_{int(half)}"
+                    for clipped in (False, True):
+                        suffix = "_clipped.bin" if clipped else "_full.bin"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = []
+                        for y in range(16):
+                            for x in range(16):
+                                number = struct.unpack("<I", struct.pack("<f", x + .5))[0] if x & (2 if clipped else 1) else 11
+                                expected.append((number,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} joined validity differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+            for narrow in (False, True):
+                name = f"partial_mask_{int(narrow)}"
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            number = struct.unpack("<I", struct.pack("<f", x + .5))[0] if x & 4 else 11
+                            expected.append((number,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} low-half restore differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            for narrow, leading in ((False, False), (False, True), (True, False), (True, True)):
+                name = f"rotated_mask_{int(narrow)}_{int(leading)}"
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [(x * ((x & 3) + 1),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} rotated loop differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            for name, narrow, kind, mode in SDWA_COMPARES:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            selected = x % 4 < 2 if kind in ("select", "signed") else x % 4 == 2
+                            active = mode == "full" or mode == "odd" and x & 1
+                            number = 23 if selected and active else 11
+                            expected.append((number,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} SDWA predicate differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            carry_cases = [(name, bias, mode) for name, _, _, _, bias, mode in CARRY_CHAINS]
+            carry_cases.extend((f"carry_chain_1_1_add_{bias}_full_hi", bias, "full") for bias in (0, 24, 56))
+            for name, bias, mode in carry_cases:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            carry_value = 1 << ((x + bias) & 63)
+                            if mode == "full" or mode == "odd" and x & 1:
+                                carry_value -= 1
+                            pair = (carry_value & 0xffffffff, carry_value >> 32)
+                            expected.append(pair * 2 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} carry chain differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+            for name, op, narrow, bias, mode in PAIR_SHIFTS:
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            amount = (x + bias) & 63
+                            shift_input = 0x89abcdef12345678
+                            if op == "arith":
+                                shift_input -= 1 << 64
+                            shifted = (shift_input << amount if op == "left" else shift_input >> amount) & ((1 << 64) - 1)
+                            pair = (shifted & 0xffffffff, shifted >> 32) if mode == "full" or mode == "odd" and x & 1 else ((0x12345678, 0x89abcdef) if narrow else (11, 13))
+                            expected.append(pair * 2 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} pair shift differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
         if not packed:
             for clipped, value in ((False, 0x7ab1e001), (True, 0x971413e3)):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
@@ -2236,6 +4724,42 @@ Out main(uint id : SV_VertexID) {
                         if expected != (trial / (shader + suffix)).read_bytes():
                             raise ValueError(f"{shader}{suffix} packed raw buffer component mismatch")
                         words += len(expected) // 4
+                for name, _, mode, _ in WIDE_TEXTURE_ATOMICS:
+                    for shader in (name, name + "_reference"):
+                        data = (trial / (shader + suffix)).read_bytes()
+                        for y in range(16):
+                            for x in range(16):
+                                covered = not clipped or 3 <= x < 11 and 3 <= y < 11
+                                selected = mode == "full" or mode == "mask" and x & 1
+                                red = struct.unpack_from("<I", data, (y * 16 + x) * 16)[0]
+                                expected_red = struct.unpack("<I", struct.pack("<f", x + .5))[0] if covered else 17
+                                candidate = ((x & 3) << 32) | ((x - 8) & 0xffffffff)
+                                expected = max((1 << 32) | 17, candidate) if covered and selected else (1 << 32) | 17
+                                actual = struct.unpack_from("<Q", data, 4096 + y * 256 + x * 8)[0]
+                                if red != expected_red or actual != expected:
+                                    raise ValueError(f"{shader}{suffix} uint64 atomic differs from CPU at ({x},{y}): {actual:#x} != {expected:#x}")
+                        words += 256 * 3
+                for name, op, dim, _, mode, _ in TEXTURE_EXTREMA:
+                    for shader in (name, name + "_reference"):
+                        data = (trial / (shader + suffix)).read_bytes()
+                        for y in range(16):
+                            for x in range(16):
+                                covered = not clipped or 3 <= x < 11 and 3 <= y < 11
+                                selected = mode == "full" or mode == "mask" and x & 1
+                                red = struct.unpack_from("<I", data, (y * 16 + x) * 16)[0]
+                                expected_red = struct.unpack("<I", struct.pack("<f", x + .5))[0] if covered else 17
+                                if red != expected_red:
+                                    raise ValueError(f"{shader}{suffix} color mismatch at ({x},{y})")
+                                for z in range(2 if dim == 2 else 1):
+                                    expected = 17
+                                    if covered and selected and (dim != 2 or z == x & 1):
+                                        candidate = x - 8 if op.startswith("s") else (x - 8) & 0xffffffff
+                                        result = (17 | candidate) if op == "or" else min(17, candidate) if op.endswith("min") else max(17, candidate)
+                                        expected = result & 0xffffffff
+                                    texel = struct.unpack_from("<I", data, 4096 + z * 4096 + y * 256 + x * 4)[0]
+                                    if texel != expected:
+                                        raise ValueError(f"{shader}{suffix} atomic texel mismatch at ({x},{y},{z}): {texel} != {expected}")
+                        words += 256 * (3 if dim == 2 else 2)
                 for name, mode, _ in TEXTURE_MINS:
                     for shader in (name, name + "_reference"):
                         data = (trial / (shader + suffix)).read_bytes()
@@ -2423,6 +4947,406 @@ Out main(uint id : SV_VertexID) {
                     if pixels != expected_nested:
                         raise ValueError(f"{name}{suffix} nested mask or restore mismatch")
                     words += 4 * len(pixels)
+                for name, _, limit, form in SHRINKING_LOOPS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(x * ((x & limit) - int(form == "branch" and x & limit >= 2)),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} shrinking loop differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        for kind in ("aliased_saveexec", "narrow_restore"):
+                            name = f"{kind}_{int(narrow)}_{int(empty)}"
+                            pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                            expected = [(23 if x & 1 and not empty else 11,) * 4
+                                        if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                        for y in range(16) for x in range(16)]
+                            reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                            if pixels != expected or pixels != reference:
+                                raise ValueError(f"{name}{suffix} bounded restore differs from CPU or DXC")
+                            words += 4 * len(pixels)
+                for narrow in (False, True):
+                    name = f"loop_uniform_safe_{int(narrow)}"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [(12,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} loop uniform value differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for narrow in (False, True):
+                    for scalar in (False, True):
+                        name = f"waterfall_uniform_{int(narrow)}_{int(scalar)}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [(18, 1, int(not clipped), 18)
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} uniform waterfall differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+                for narrow in (False, True):
+                    for family in ("quad_validity", "accumulated_validity"):
+                        name = f"{family}_{int(narrow)}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = []
+                        for y in range(16):
+                            for x in range(16):
+                                kept = x & 5 == 0 if family == "quad_validity" else bool(x & 1)
+                                number = 23 if family == "quad_validity" or y & 1 else 31
+                                expected.append((number,) * 4 if kept and (not clipped or 3 <= x < 11 and 3 <= y < 11) else (17, 29, 43, 71))
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} mask validity differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+                for name, _, _ in NARROW_COMPARES:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [(23 if x else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} narrow predicate differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for name, _, mode, half_bits in HALF_CONVERSIONS:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    half = struct.unpack("<H", struct.pack("<e", struct.unpack("<f", struct.pack("<I", half_bits))[0]))[0]
+                    expected_value = (half_bits,) * 4 if mode in ("low", "move") else (half_bits, 0x40200000, half | 0x41000000, 0x40200000)
+                    expected = [expected_value if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} partial half conversion differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for name, _, mode in UNSKIPPED_CHAINS:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [((31 if mode != "second_empty" and y & 1 else 23) if mode != "first_empty" and x & 4 else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} unskipped CMPX chain differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for name, _, mode, targets, expand in TERMINAL_EXPORTS:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = [(value,) * 4 if (mode == "full" or mode == "odd" and (expand or x & 1))
+                                and (not clipped or 3 <= x < 11 and 3 <= y < 11) else (17, 29, 43, 71)
+                                for value in (23, 31, 47)[:targets] for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} terminal VM differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"masked_cbv_nested_live_{int(narrow)}_{int(empty)}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [((31 if not empty and x % 4 == 1 else 11),) * 4
+                                    if (empty or x % 4 != 1 or y % 2 == 0)
+                                    and (not clipped or 3 <= x < 11 and 3 <= y < 11) else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} nested coverage differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"shared_backup_{int(narrow)}_{int(empty)}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [((11 if empty else 31 if clipped and y & 1 else 23 if not clipped and x & 4 else 11),) * 4
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} shared EXEC backup differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+                for name, _, mode in UNIFORM_BUFFERS:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    loaded = 3 if name.startswith("uniform_cbv_") else (0x971413e3 if clipped else 0x7ab1e001) ^ 0xff00ff00
+                    expected = [((loaded if mode == "full" or mode == "odd" and x & 4 else 11),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} uniform indexed read differs from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for op in ("max", "mulhi", "median"):
+                    name = "vector_limits_" + op
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            a, b, c = 0x80000000 | x, 0x40000003, 0xfffffffe
+                            alu_result = {"max": max(a, b), "mulhi": ((a - 2**32) * b >> 32) & 0xffffffff,
+                                     "median": sorted((a, b, c))[1]}[op]
+                            expected.append((alu_result,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17,29,43,71))
+                    actual = (trial / (name + suffix)).read_bytes()
+                    if list(struct.iter_unpack("<4I", actual)) != expected or actual != (trial / (name + "_reference" + suffix)).read_bytes():
+                        raise ValueError(f"{name}{suffix} integer result differs from CPU or DXC")
+                    words += len(actual) // 4
+                for name, op, limit in SCALAR_LIMITS:
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    argument = int(not clipped)
+                    bound = limit - (1 << 32) if op.startswith("i") and limit & 0x80000000 else limit
+                    pick = argument < bound if op.endswith("min") else argument > bound
+                    selected = (argument if pick else limit, 23 if pick else 11, argument, limit)
+                    expected = [selected if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                        raise ValueError(f"{name}{suffix} scalar extrema differ from CPU or DXC")
+                    words += 2 * len(actual) // 4
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"relative_join_{int(narrow)}_{int(empty)}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [((23 if not empty and not clipped and x & 4 else 11),) * 4
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} joined predicate differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+                        name = f"crossing_selection_{int(narrow)}_{int(empty)}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [((12 if clipped else 24 if not empty and x & 4 else 11),) * 4
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} crossing selection differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
+
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"complement_kill_{int(narrow)}_{int(empty)}"
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        expected = [(23,) * 4 if x & 1 and not empty
+                                    and (not clipped or 3 <= x < 11 and 3 <= y < 11) else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} complement discard differs from CPU or DXC")
+                        words += 4 * len(pixels)
+                for name, _, parent, child, rounds in LOOP_PARENT_PREDICATES:
+                    expected = [(11 + (3*rounds if not clipped and not parent and not child and x & 4 and y & 1 else 0),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17,29,43,71)
+                                for y in range(16) for x in range(16)]
+                    actual = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} invariant loop EXEC differs from CPU or DXC")
+                    words += 4 * len(actual)
+                for name, _, vcc in JOINED_MASKS:
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            selected = not clipped if vcc else bool(x & (2 if clipped else 1))
+                            expected.append((23 if selected else 11,) * 4
+                                            if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17,29,43,71))
+                    actual = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} joined mask differs from CPU or DXC")
+                    words += 4 * len(actual)
+                for name, _, mode in TYPED_BUFFER_STORES:
+                    expected = [(0., 0., 0., 0.)] * 256
+                    for i in range(256):
+                        x, y = i % 16, i // 16
+                        if clipped and not (3 <= x < 11 and 3 <= y < 11):
+                            continue
+                        if mode == "full" or mode == "odd" and x & 1 or mode == "zero" and i == 17:
+                            expected[0 if mode == "zero" else i] = (x + .5, y + .5, 1., 2.)
+                    actual = (trial / (name + "_uav" + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference_uav" + suffix)).read_bytes()
+                    color = (trial / (name + suffix)).read_bytes()
+                    if (list(struct.iter_unpack("<4f", actual)) != expected or actual != reference
+                            or color != (trial / (name + "_reference" + suffix)).read_bytes()):
+                        raise ValueError(f"{name}{suffix} typed buffer store differs from CPU or DXC")
+                    words += (len(color) + len(actual)) // 4
+                for name, channels, _, mode, _ in TYPED_BUFFER_READS:
+                    values = [struct.unpack("<4I", struct.pack("<4f", *row))
+                              for row in ((1.25,2.5,3.75,4.0),(5.5,6.75,7.0,8.25))]
+                    selected_mode = mode.removeprefix("zero") or "full"
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            if clipped and not (3 <= x < 11 and 3 <= y < 11):
+                                expected.append((17,29,43,71))
+                            elif selected_mode == "full" or selected_mode == "odd" and x & 1:
+                                expected.append(values[0 if mode.startswith("zero") else x&1][:channels] + (11,) * (4-channels))
+                            else:
+                                expected.append((11,) * 4)
+                    actual = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} typed buffer read differs from CPU or DXC")
+                    words += 4 * len(actual)
+                for name, _, parent, child in PARENT_PREDICATES:
+                    expected = [(23 if not clipped and not parent and not child and x & 4 and y & 1 else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17,29,43,71)
+                                for y in range(16) for x in range(16)]
+                    actual = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} parent-relative predicate differs from CPU or DXC")
+                    words += 4 * len(actual)
+                for guarded in (False, True):
+                    name = f"nested_vcc_{int(guarded)}"
+                    expected = [(0 if guarded and clipped else 6,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17,29,43,71)
+                                for y in range(16) for x in range(16)]
+                    actual = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if actual != expected or actual != reference:
+                        raise ValueError(f"{name}{suffix} nested VCC loop differs from CPU or DXC")
+                    words += 4 * len(actual)
+                for name, _, _, _ in VCC_SCRATCH:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(63 if clipped else 64,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} scalar VCC scratch differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for conditional in (False, True):
+                    for looped in (False, True):
+                        name = f"backward_diamond_{'loop_' if looped else ''}{int(conditional)}"
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        expected = [((38 if clipped else 30) + 3 * int(looped),) * 4
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} mixed loop layout differs from CPU or DXC")
+                        words += 4 * len(pixels)
+                for narrow in (False, True):
+                    name = f"subset_restore_{int(narrow)}"
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(23 if x & 3 == 1 else 11,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} subset restore differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name, op, _, mode in BUFFER_EXTREMA + TYPED_EXTREMA:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(23,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    rows = list(struct.unpack("<18I", (trial / (name + "_uav" + suffix)).read_bytes()))
+                    expected_rows = [0xa55aaaaa] * 18
+                    for y in range(16):
+                        for x in range(16):
+                            if mode == "empty" or mode == "odd" and not x & 1 or clipped and not (3 <= x < 11 and 3 <= y < 11):
+                                continue
+                            old = expected_rows[y]
+                            if op.startswith("s"):
+                                old = old - 0x100000000 if old & 0x80000000 else old
+                            result = min(old, x+17) if op.endswith("min") else max(old, x+17+((x&3) if mode == "loop" else 0))
+                            expected_rows[y] = result & 0xffffffff
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    reference_rows = list(struct.unpack("<18I", (trial / (name + "_reference_uav" + suffix)).read_bytes()))
+                    if pixels != expected or rows != expected_rows or pixels != reference or rows != reference_rows:
+                        raise ValueError(f"{name}{suffix} integer atomic differs from CPU or DXC")
+                    words += 4 * len(pixels) + len(rows)
+                for name, _, empty in REMAINING_MASK_LOOPS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(0 if empty else x,) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} remaining-mask loop differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name in [*(f"raster_pack_{mode}" for mode in range(4)), "wave32_scalar_hi"]:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            if clipped and not (3 <= x < 11 and 3 <= y < 11):
+                                expected.append((17, 29, 43, 71))
+                            elif name == "wave32_scalar_hi":
+                                expected.append((0x7fffffff, 63) * 2 if clipped else (0, 64) * 2)
+                            else:
+                                mode = int(name.rsplit("_", 1)[-1])
+                                pack_value = (x + .5, (x + .5) * 32, -(x + .5), 0)[mode]
+                                pack_byte = max(0, min(255, round(pack_value)))
+                                pack_shift = 8 * (x & 3)
+                                pack_word = (0xdeadbeef & ~(255 << pack_shift)) | (pack_byte << pack_shift)
+                                expected.append((pack_word,) * 4)
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} scalar or byte-pack result differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name, _, rounds, _, empty in MASKED_SCALAR_LOOPS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(11 + (rounds * x if x & 1 and not empty else 0),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} masked scalar loop differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for name, _, empty, outer, inner in NESTED_COUNTED_LOOPS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [(11 + (outer * inner * x if x & 1 and not empty else 0),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} nested loop differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for narrow in (False, True):
+                    name = f"loop_complement_{int(narrow)}"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    expected = [(3 * (x if x & 1 else 23),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if list(struct.iter_unpack("<4I", actual)) != expected or actual != (trial / (name + "_reference" + suffix)).read_bytes():
+                        raise ValueError(f"{name}{suffix} complementary lanes differ from CPU or DXC")
+                    words += len(actual) // 4
+                    for rounds in (1, 3):
+                        name = f"rotated_copy_{int(narrow)}_{rounds}"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        expected = [(7 + rounds*x, 7 + (rounds-1)*x, 7 + rounds*x, rounds)
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if list(struct.iter_unpack("<4I", actual)) != expected or actual != (trial / (name + "_reference" + suffix)).read_bytes():
+                            raise ValueError(f"{name}{suffix} rotated copy differs from CPU or DXC")
+                        words += len(actual) // 4
+                    for update in (False, True):
+                        name = f"predicate_loop_{int(narrow)}_{int(update)}"
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        expected = [((x * ((1 if x & 1 else 2) if update else (3 if x & 1 else 0))),) * 4
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} loop predicate differs from CPU or DXC")
+                        words += 4 * len(pixels)
+                for name, rounds, _, empty in SELECTED_COUNTED_LOOPS:
+                    pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    expected = [((11 + (rounds * x if x & 1 and not empty else 0)),) * 4
+                                if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                    if pixels != expected or pixels != reference:
+                        raise ValueError(f"{name}{suffix} selected loop differs from CPU or DXC")
+                    words += 4 * len(pixels)
+                for narrow in (False, True):
+                    for empty in (False, True):
+                        name = f"mask_difference_{int(narrow)}_{int(empty)}"
+                        pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                        expected = [(23 if x & 5 == 5 and not empty else 11,) * 4
+                                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                    for y in range(16) for x in range(16)]
+                        reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
+                        if pixels != expected or pixels != reference:
+                            raise ValueError(f"{name}{suffix} mask difference differs from CPU or DXC")
+                        words += 4 * len(pixels)
                 for name, rounds, _, _, _ in COUNTED_LOOPS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
                     expected = [(rounds * x, rounds) * 2 if not clipped or 3 <= x < 11 and 3 <= y < 11
@@ -2431,7 +5355,7 @@ Out main(uint id : SV_VertexID) {
                     if pixels != expected or pixels != reference:
                         raise ValueError(f"{name}{suffix} scalar loop differs from CPU or DXC")
                     words += 4 * len(pixels)
-                for name, kind, _, _ in COUNTED_RESOURCE_LOOPS:
+                for name, kind, _, _ in COUNTED_RESOURCE_LOOPS + VCC_RESOURCE_LOOPS:
                     if kind != "cbv":
                         continue
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
@@ -2657,7 +5581,7 @@ Out main(uint id : SV_VertexID) {
                 if pixels != expected:
                     raise ValueError("scalar flags or signed vector shift mismatch")
                 words += len(pixels) // 4
-            for name in ("survivor_saved", "survivor_intersection", "survivor_execz", "survivor_vcc"):
+            for name in ("survivor_saved", "survivor_intersection", "survivor_execz", "survivor_wait", "survivor_vcc"):
                 for clipped in (False, True):
                     suffix = "_clipped.bin" if clipped else "_full.bin"
                     pixels = (trial / (name + suffix)).read_bytes()

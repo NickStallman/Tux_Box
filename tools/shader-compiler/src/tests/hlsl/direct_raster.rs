@@ -161,10 +161,10 @@ fn pixel_quad_requires_intact_masks_and_defined_helper_values() {
     assert!(translate(&[save, set, enter, 0x7e00_02fa, 0xff0c_b100, restore]).is_err());
     // A low-word write could leave half of a wide guest wave unexpanded.
     assert!(translate(&[save, 0xbefe_097e, set, restore]).is_err());
-    // Exports under a conditional mask need their own kill/valid-mask lowering.
+    // A stable terminal VM now supplies coverage, including a final WQM expansion.
     let selected = [save, enter, set, 0x7d84_0080, 0x87fe_6a7e];
-    assert!(translate(&selected).is_err());
-    assert!(translate(&[&selected[..], &[enter]].concat()).is_err());
+    assert!(translate(&selected).is_ok());
+    assert!(translate(&[&selected[..], &[enter]].concat()).is_ok());
 }
 
 #[test]

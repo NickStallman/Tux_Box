@@ -1,6 +1,9 @@
 //! Fixed raster bindings. Table addresses and descriptor words are symbolic:
 //! A resolved buffer count is also available to numeric instructions.
-use super::{Defined, Enc, Insn, Lowering, Opnd, Reg, Res, mesh_views, quad::QuadExec};
+use super::{
+    Defined, Enc, Insn, Lowering, Opnd, Reg, Res, mesh_views,
+    quad::{self, QuadExec},
+};
 use std::collections::BTreeMap;
 
 pub(super) fn entry(l: &mut Lowering, defined: &mut BTreeMap<Reg, Defined>) -> Result<(), String> {
@@ -249,15 +252,33 @@ pub(super) fn lower(
         }
         return Ok(true);
     }
+    if ins.enc == Enc::Mimg && ins.mnemonic == "image_get_resinfo" {
+        let ([Opnd::Vgpr(dst)], [addresses @ .., Opnd::Sgpr(texture), _]) = (ins.dst.as_slice(), ins.src.as_slice())
+        else {
+            return Err("direct: raster dimension query operands".into());
+        };
+        let Some([view @ (Res::Tex(_, dim @ (1 | 5)) | Res::HeapTexture(_, dim @ (1 | 5)))]) =
+            l.em.res.get(&i).map(Vec::as_slice)
+        else {
+            return Err("direct: raster dimension query needs a supported texture view".into());
+        };
+        if ins.aux.imm != i64::from(*dim) {
+            return Err("direct: raster dimension query disagrees with its texture view".into());
+        }
+        check_texture(l, *texture, view, defined)?;
+        read_image(l, block, ins, *dst, addresses, 1, defined, None)?;
+        return Ok(true);
+    }
     if ins.enc == Enc::Mimg && matches!(ins.mnemonic.as_str(), "image_load" | "image_load_mip") {
         let ([Opnd::Vgpr(dst)], [addresses @ .., Opnd::Sgpr(texture), _]) = (ins.dst.as_slice(), ins.src.as_slice())
         else {
             return Err("direct: raster texture load operands".into());
         };
-        // Mesh 1D and 3D views use one or three integer coordinates. A16 packs
+        // Pixel and mesh 1D and 3D views use one or three integer coordinates. A16 packs
         // two 16-bit axes into one VGPR and is not this path. D16 is a result
         // format, not a coordinate packing, so it does not exclude the view.
-        let mesh = l.em.ex.stage == crate::Stage::Mesh && ins.raw[1] & (1 << 30) == 0;
+        let dimensional =
+            matches!(l.em.ex.stage, crate::Stage::Mesh | crate::Stage::Pixel) && ins.raw[1] & (1 << 30) == 0;
         let Some([view]) = l.em.res.get(&i).map(Vec::as_slice) else {
             return Err(format!(
                 "direct: unsupported raster texture binding for {} at {:#x}",
@@ -273,8 +294,12 @@ pub(super) fn lower(
             && matches!(view, Res::HeapTexture(_, 0));
         let dim = if let Res::Tex(_, d @ (1 | 5)) | Res::Uav(_, d @ 1) | Res::HeapTexture(_, d @ 1) = *view {
             d
-        } else if mesh && let Res::Tex(_, d @ (0 | 2)) | Res::HeapTexture(_, d @ (0 | 2 | 5)) = *view {
+        } else if dimensional && let Res::Tex(_, d @ (0 | 2)) | Res::HeapTexture(_, d @ (0 | 2)) = *view {
             d
+        } else if l.em.ex.stage == crate::Stage::Mesh
+            && let Res::HeapTexture(_, 5) = *view
+        {
+            5
         } else if vertex_heap_1d {
             0
         } else {
@@ -301,7 +326,7 @@ pub(super) fn lower(
             2 | 5 => 3,
             _ => 2,
         } + u8::from(ins.mnemonic == "image_load_mip");
-        read_image(l, block, ins, *dst, addresses, coords, defined)?;
+        read_image(l, block, ins, *dst, addresses, coords, defined, None)?;
         return Ok(true);
     }
     if ins.enc == Enc::Mimg
@@ -317,7 +342,7 @@ pub(super) fn lower(
                 | "image_get_lod"
         )
     {
-        sample(l, block, ins, defined)?;
+        sample(l, block, ins, defined, quad)?;
         return Ok(true);
     }
     let packed = ins.enc == Enc::Mtbuf && ins.op < 4;
@@ -329,7 +354,7 @@ pub(super) fn lower(
             ins.mnemonic.as_str(),
             "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
         );
-    let typed = mesh_views::typed_load(l, ins, view)?;
+    let typed = mesh_views::typed_access(l, ins, view)?;
     if packed || heap_format || typed || (ins.enc == Enc::Mubuf && ins.mnemonic.starts_with("buffer_load_dword")) {
         let ([Opnd::Vgpr(dst)], [address, Opnd::Sgpr(base), offset]) = (ins.dst.as_slice(), ins.src.as_slice()) else {
             return Err("direct: malformed raster buffer load".into());
@@ -369,10 +394,8 @@ pub(super) fn lower(
             uniform &= defined.get(&Reg::V(offset)) == Some(&Defined::WaveUniform);
         }
         let width = if packed {
-            l.typed_raw_load(i, block)?;
             u8::try_from(ins.op + 1).expect("MTBUF load width")
         } else {
-            l.buffer(i, block)?;
             match ins.mnemonic.as_str() {
                 "buffer_load_dword" | "buffer_load_format_x" => 1,
                 "buffer_load_dwordx2" | "buffer_load_format_xy" => 2,
@@ -381,34 +404,69 @@ pub(super) fn lower(
                 _ => return Ok(false),
             }
         };
+        let mut inputs = vec![*offset];
+        if ins.aux.mask & 3 != 0 {
+            inputs.push(*address);
+        }
+        if ins.aux.mask & 3 == 3
+            && let Opnd::Vgpr(v) = address
+        {
+            inputs.push(Opnd::Vgpr(v + 1));
+        }
+        let read_uniform = if !packed
+            && matches!(view, Some([Res::Raw(_, false) | Res::Buf(_, false) | Res::CbDyn(_)]))
+            && let Some(quad) = quad
+        {
+            quad.uniform_read(l, block, &inputs, *dst, width, quad::Read::Buffer)?
+        } else {
+            false
+        };
+        if !read_uniform {
+            if packed {
+                l.typed_raw_load(i, block)?;
+            } else {
+                l.buffer(i, block)?;
+            }
+        }
         let value = if uniform { Defined::WaveUniform } else { Defined::Word };
         for k in 0..width {
             defined.insert(Reg::V(dst.checked_add(k).ok_or("direct: raster buffer destination overflow")?), value);
-        }
-        if ins.aux.mask == 0
-            && matches!(view, Some([Res::Raw(_, false) | Res::Buf(_, false)]))
-            && let Some(quad) = quad
-        {
-            quad.uniform_buffer_load(l, block, *dst, width);
         }
         return Ok(true);
     }
     Ok(false)
 }
 
-/// Non-returning, element-indexed bit updates of a fixed structured UAV.
+/// Non-returning, element-indexed integer updates of a fixed structured UAV.
 /// Each guest lane issues its update only when its EXEC bit is set.
-pub(super) fn bit_atomic(ins: &Insn) -> bool {
-    ins.enc == Enc::Mubuf && matches!(ins.mnemonic.as_str(), "buffer_atomic_and" | "buffer_atomic_or")
+pub(super) fn buffer_atomic(ins: &Insn) -> bool {
+    ins.enc == Enc::Mubuf
+        && matches!(
+            ins.mnemonic.as_str(),
+            "buffer_atomic_and"
+                | "buffer_atomic_or"
+                | "buffer_atomic_smin"
+                | "buffer_atomic_umin"
+                | "buffer_atomic_smax"
+                | "buffer_atomic_umax"
+        )
+}
+
+pub(super) fn texture_atomic(ins: &Insn) -> bool {
+    matches!(
+        ins.mnemonic.as_str(),
+        "image_atomic_smin" | "image_atomic_umin" | "image_atomic_smax" | "image_atomic_umax" | "image_atomic_or"
+    )
 }
 
 pub(super) fn image_update(ins: &Insn) -> bool {
-    matches!(ins.mnemonic.as_str(), "image_store" | "image_atomic_umin")
+    ins.mnemonic == "image_store" || texture_atomic(ins)
 }
 
-/// A non-returning minimum of one uint in a fixed 2D UAV. The common image
-/// lowering predicates the atomic on EXEC; the caller proves pixel coverage.
-pub(super) fn texture_min(
+/// A non-returning integer update in a fixed 2D or 3D UAV. A verified
+/// two-word 2D UMAX uses the shared typed uint64 lowering. The common
+/// image lowering predicates the atomic on EXEC; the caller proves coverage.
+pub(super) fn texture_atomic_update(
     l: &mut Lowering,
     block: usize,
     ins: &Insn,
@@ -419,19 +477,29 @@ pub(super) fn texture_min(
     else {
         return Err("direct: unsupported texture atomic operands".into());
     };
-    if !matches!(l.em.res.get(&l.current).map(Vec::as_slice), Some([Res::Uav(_, 1)]))
-        || ins.aux.imm != 1
-        || ins.aux.mask != 1
+    let Some([Res::Uav(slot, dim @ (1 | 2))]) = l.em.res.get(&l.current).map(Vec::as_slice) else {
+        return Err("direct: raster texture atomic needs a fixed 2D or 3D UAV".into());
+    };
+    let coords = if *dim == 2 { 3 } else { 2 };
+    let wide =
+        *dim == 1 && l.em.wide_visibility_uavs.contains(slot) && crate::hlsl::wide_atomic_coordinates(ins).is_ok();
+    if ins.aux.imm != i64::from(*dim)
+        || ins.aux.mask != if wide { 3 } else { 1 }
         || ins.raw[0] & (1 << 13) != 0
         || ins.raw[1] >> 30 != 0
         || l.em.msel.contains_key(&l.current)
     {
-        return Err("direct: raster texture atomic needs a non-returning one-word fixed 2D UAV update".into());
+        return Err("direct: raster texture atomic needs a non-returning one-word UAV update".into());
     }
     check_descriptor(*base, 8, defined)?;
     let mut inputs = [l.dx.i32(0); 6];
-    for (k, value) in (0u8..3).zip(&mut inputs) {
-        let source = if k < 2 { image_address(ins, addresses, k)? } else { Opnd::Vgpr(*data) };
+    let words = if wide { 2 } else { 1 };
+    for (k, value) in (0u8..coords + words).zip(&mut inputs) {
+        let source = if k < coords {
+            image_address(ins, addresses, k)?
+        } else {
+            Opnd::Vgpr(data.checked_add(k - coords).ok_or("direct: texture atomic data register overflow")?)
+        };
         l.check_raster_operand(&source, defined)?;
         *value = l.read(block, &source)?;
     }
@@ -473,6 +541,40 @@ pub(super) fn texture_write(
     Ok((l.image(l.current, block)?, inputs))
 }
 
+pub(super) fn typed_store(
+    l: &mut Lowering,
+    block: usize,
+    ins: &Insn,
+    defined: &BTreeMap<Reg, Defined>,
+) -> Result<(usize, [tuxbox_dxil::module::Value; 6]), String> {
+    let ([Opnd::Vgpr(data)], [index @ Opnd::Vgpr(_), Opnd::Sgpr(base), Opnd::ConstInt(0)]) =
+        (ins.dst.as_slice(), ins.src.as_slice())
+    else {
+        return Err("direct: malformed raster typed store".into());
+    };
+    let view = l.em.res.get(&l.current).map(Vec::as_slice);
+    if !matches!(view, Some([Res::TBuf(slot, true)]) if !l.em.tbuf_uint.contains(slot))
+        || !mesh_views::typed_access(l, ins, view)?
+        || ins.aux.imm != 0
+        || l.em.bsel.contains_key(&l.current)
+    {
+        return Err("direct: pixel format store requires a fixed four-channel typed UAV".into());
+    }
+    check_descriptor(*base, 4, defined)?;
+    let mut inputs = [l.dx.i32(0); 6];
+    inputs[0] = l.body.read(Reg::ExecLo, block);
+    if ins.aux.mask == 2 {
+        l.check_raster_operand(index, defined)?;
+        inputs[1] = l.read(block, index)?;
+    }
+    for (k, value) in (0u8..).zip(&mut inputs[2..]) {
+        let src = Opnd::Vgpr(data.checked_add(k).ok_or("direct: raster typed store register overflow")?);
+        l.check_raster_operand(&src, defined)?;
+        *value = l.read(block, &src)?;
+    }
+    Ok((l.buffer(l.current, block)?, inputs))
+}
+
 pub(super) fn structured_write(
     l: &mut Lowering,
     block: usize,
@@ -484,11 +586,11 @@ pub(super) fn structured_write(
     else {
         return Err("direct: raster write needs an indexed UAV".into());
     };
-    if ins.aux.mask != 2
-        || (ins.aux.imm != 0 && (bit_atomic(ins) || ins.aux.imm % 4 != 0))
-        || !matches!(l.em.res.get(&l.current).map(Vec::as_slice), Some([Res::Buf(_, true)]))
-    {
-        return Err("direct: raster write needs a non-returning structured UAV update".into());
+    let view = l.em.res.get(&l.current).map(Vec::as_slice);
+    let indexed = matches!(view, Some([Res::Buf(_, true)]))
+        || buffer_atomic(ins) && matches!(view, Some([Res::TBuf(slot, true)]) if l.em.tbuf_uint.contains(slot));
+    if ins.aux.mask != 2 || (ins.aux.imm != 0 && (buffer_atomic(ins) || ins.aux.imm % 4 != 0)) || !indexed {
+        return Err("direct: raster write needs a non-returning indexed UAV update".into());
     }
     check_descriptor(*base, 4, defined)?;
     l.check_raster_operand(index, defined)?;
@@ -565,7 +667,13 @@ fn check_texture(l: &Lowering, texture: u8, view: &Res, defined: &BTreeMap<Reg, 
     Ok(())
 }
 
-fn sample(l: &mut Lowering, block: usize, ins: &Insn, defined: &mut BTreeMap<Reg, Defined>) -> Result<(), String> {
+fn sample(
+    l: &mut Lowering,
+    block: usize,
+    ins: &Insn,
+    defined: &mut BTreeMap<Reg, Defined>,
+    quad: Option<&mut QuadExec>,
+) -> Result<(), String> {
     let i = l.current;
     let ([Opnd::Vgpr(dst)], [addresses @ .., Opnd::Sgpr(texture), Opnd::Sgpr(sampler)]) =
         (ins.dst.as_slice(), ins.src.as_slice())
@@ -590,7 +698,7 @@ fn sample(l: &mut Lowering, block: usize, ins: &Insn, defined: &mut BTreeMap<Reg
         && (ins.aux.imm != 5
             || !matches!(
                 ins.mnemonic.trim_end_matches("_o"),
-                "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_d"
+                "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_d" | "image_sample_c_lz"
             ))
     {
         return Err("direct: unsupported raster texture array operation".into());
@@ -654,14 +762,14 @@ fn sample(l: &mut Lowering, block: usize, ins: &Insn, defined: &mut BTreeMap<Reg
     }
     let lod = ins.mnemonic.trim_end_matches("_o") == "image_sample_l";
     let coords = line_or_volume.unwrap_or(2 + u8::from(array || cube) + u8::from(lod));
-    let result = read_image(l, block, ins, *dst, addresses, coords, defined);
+    let result = read_image(l, block, ins, *dst, addresses, coords, defined, quad);
     l.res_override = None;
     result
 }
 
 /// NSA encodes the used address VGPRs individually. Unused packed bytes
 /// in the extension word do not name additional inputs.
-fn image_address(ins: &Insn, addresses: &[Opnd], k: u8) -> Result<Opnd, String> {
+pub(super) fn image_address(ins: &Insn, addresses: &[Opnd], k: u8) -> Result<Opnd, String> {
     if ins.aux.imm2 != 0 {
         return match addresses.get(usize::from(k)) {
             Some(op @ Opnd::Vgpr(_)) => Ok(*op),
@@ -672,6 +780,7 @@ fn image_address(ins: &Insn, addresses: &[Opnd], k: u8) -> Result<Opnd, String> 
     Ok(Opnd::Vgpr(first.checked_add(k).ok_or("direct: raster texture address overflow")?))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_image(
     l: &mut Lowering,
     block: usize,
@@ -680,6 +789,7 @@ fn read_image(
     addresses: &[Opnd],
     coords: u8,
     defined: &mut BTreeMap<Reg, Defined>,
+    quad: Option<&mut QuadExec>,
 ) -> Result<(), String> {
     let packed = ins.raw[1] & (1 << 30) != 0;
     let half_result = ins.raw[1] & (1 << 31) != 0;
@@ -694,17 +804,28 @@ fn read_image(
         _ => 0,
     };
     let count = words + prefix + u8::from(ins.mnemonic.ends_with("_o"));
+    let mut inputs = Vec::new();
     for k in 0..count {
         let op = image_address(ins, addresses, k)?;
         l.check_raster_operand(&op, defined)?;
+        inputs.push(op);
     }
-    l.image(l.current, block)?;
     let channels = if ins.mnemonic.starts_with("image_gather4") {
         4
     } else {
         u8::try_from(ins.aux.mask.count_ones()).expect("four image components")
     };
     let words = if half_result { channels.div_ceil(2) } else { channels };
+    let uniform = if half_result && channels % 2 != 0 {
+        false
+    } else if let Some(quad) = quad {
+        quad.uniform_read(l, block, &inputs, dst, words, quad::Read::Image)?
+    } else {
+        false
+    };
+    if !uniform {
+        l.image(l.current, block)?;
+    }
     for k in 0..words {
         let reg = Reg::V(dst.checked_add(k).ok_or("direct: raster texture destination overflow")?);
         let low_only = half_result && k * 2 + 1 == channels;

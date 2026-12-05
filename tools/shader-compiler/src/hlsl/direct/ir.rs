@@ -9,6 +9,7 @@
 //! renumbered when the function is flattened into the module.
 use std::collections::HashMap;
 use tuxbox_dxil::module::{Instruction, Type, TypeId, Value};
+mod mask_changes;
 mod masks;
 
 /// A register as the lowering names it.
@@ -73,6 +74,8 @@ pub(super) struct Body {
     pub(super) vhtable: Option<Table>,
     pub(super) stable: Option<Table>,
     pub(super) track_heap_writes: bool,
+    /// Proven whole-quad mask expansions and the lane bits they expand.
+    pub(super) quad_masks: HashMap<Value, Value>,
     insts: Vec<(Instruction, Option<TypeId>)>,
     defs: HashMap<(Reg, usize), Value>,
     /// Phis created in a block before it was sealed, to complete at sealing.
@@ -100,6 +103,7 @@ impl Body {
             vhtable: None,
             stable: None,
             track_heap_writes: false,
+            quad_masks: HashMap::new(),
             insts: Vec::new(),
             defs: HashMap::new(),
             incomplete: HashMap::new(),
@@ -344,6 +348,12 @@ impl Body {
         let same = same.unwrap_or(self.zero);
         self.replaced.insert(phi, same);
         same
+    }
+
+    /// Analyses may retain a register version before its loop header is
+    /// sealed. Compare the values after resolving eliminated trivial phis.
+    pub(super) fn same_value(&self, left: Value, right: Value) -> bool {
+        self.resolve(left) == self.resolve(right)
     }
 
     /// What a value stands for once trivial phis are gone.

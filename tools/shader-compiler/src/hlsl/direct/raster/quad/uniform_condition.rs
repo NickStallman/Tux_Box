@@ -3,6 +3,46 @@
 use super::*;
 
 impl QuadExec {
+    pub(in super::super) fn clear_condition(&mut self) {
+        self.mask_scc = None;
+    }
+
+    pub(super) fn mask_condition(
+        &mut self,
+        l: &mut Lowering,
+        block: usize,
+        ins: &Insn,
+        mask: Mask,
+        defined: &mut BTreeMap<Reg, Defined>,
+    ) {
+        if !matches!(
+            ins.mnemonic.as_str(),
+            "s_and_b32"
+                | "s_and_b64"
+                | "s_or_b32"
+                | "s_or_b64"
+                | "s_xor_b32"
+                | "s_xor_b64"
+                | "s_andn2_b32"
+                | "s_andn2_b64"
+                | "s_andn2_wrexec_b32"
+                | "s_andn2_wrexec_b64"
+                | "s_and_saveexec_b32"
+                | "s_and_saveexec_b64"
+                | "s_wqm_b32"
+                | "s_wqm_b64"
+        ) {
+            return;
+        }
+        self.mask_scc = Some(mask);
+        l.body.write(Reg::Scc, block, mask.uniform.unwrap_or(mask.bit));
+        if mask.uniform.is_some() {
+            defined.insert(Reg::Scc, Defined::Word);
+        } else {
+            defined.remove(&Reg::Scc);
+        }
+    }
+
     /// A select of uniform words by a uniform predicate is another broadcast.
     /// Evaluate its scalar without letting helper or masked VGPR bits enter it.
     pub(super) fn uniform_select(
@@ -81,7 +121,9 @@ impl QuadExec {
         let mask = self.operand(l, block, &Opnd::VccLo, if self.narrow { 1 } else { 2 }, defined)?;
         mask.uniform.or_else(|| {
             let &(exec, predicate) = self.relative_conditions.get(&mask.bit)?;
-            (guarded && exec == self.exec.bit).then_some(predicate)
+            let bounded = l.body.mask_contains(self.exec.bit, mask.bit, l.dx.i32(0), l.dx.i32(1));
+            let domain = exec == self.exec.bit || l.body.mask_contains(exec, self.exec.bit, l.dx.i32(0), l.dx.i32(1));
+            ((guarded || self.nonempty()) && domain && bounded).then_some(predicate)
         })
     }
 
@@ -116,8 +158,8 @@ impl QuadExec {
         Ok(predicate)
     }
 
-    /// A bounded mask has no bits outside the current EXEC and one uniform
-    /// predicate inside it. Combining two such masks preserves that domain.
+    /// The predicate agrees inside the current EXEC. Complements can have
+    /// bits outside that domain; a wave branch must separately prove bounds.
     fn relative_operand(
         &self,
         l: &mut Lowering,
@@ -126,8 +168,8 @@ impl QuadExec {
         words: u8,
         defined: &BTreeMap<Reg, Defined>,
     ) -> Option<Value> {
-        if *op == Opnd::ConstInt(0) {
-            return Some(l.dx.i32(0));
+        if matches!(op, Opnd::ConstInt(0 | -1)) {
+            return Some(l.dx.i32(u32::from(*op == Opnd::ConstInt(-1))));
         }
         let mask = self.operand(l, block, op, words, defined)?;
         if mask.bit == l.dx.i32(0) {
@@ -137,7 +179,7 @@ impl QuadExec {
             return Some(l.dx.i32(1));
         }
         let &(base, truth) = self.relative_conditions.get(&mask.bit)?;
-        (base == self.exec.bit).then_some(truth)
+        (base == self.exec.bit || l.body.mask_contains(base, self.exec.bit, l.dx.i32(0), l.dx.i32(1))).then_some(truth)
     }
 
     pub(super) fn combine_condition(

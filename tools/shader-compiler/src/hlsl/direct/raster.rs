@@ -5,8 +5,11 @@ mod branch;
 mod geometry;
 mod half_interp;
 mod kill;
+mod mask_equal;
 mod mask_flow;
 mod mesh;
+mod mode_flow;
+mod outputs;
 pub(in crate::hlsl) use mesh::lower_mesh;
 mod mesh_loop;
 mod mesh_mask;
@@ -77,6 +80,15 @@ fn lane_local_tail(code: &[Insn]) -> usize {
         // destination writes can ignore helpers when every later use is local.
         if code[last].enc == Enc::Mimg && code[last].mnemonic.starts_with("image_sample") { last } else { last + 1 }
     })
+}
+
+/// One final VM export supplies the same valid-pixel mask for every output.
+/// No later mask write or branch may give different targets different coverage.
+fn terminal_exports(code: &[Insn], start: usize) -> bool {
+    let Some(length) = code[start..].iter().position(|op| op.mnemonic == "s_endpgm") else { return false };
+    let tail = &code[start..start + length + 1];
+    lane_local_tail(tail) == 0
+        && tail.iter().rev().find(|op| op.enc == Enc::Exp).is_some_and(|op| op.raw[0] & 0x1800 == 0x1800)
 }
 
 fn elements(sig: &[SigElement], stage: Stage, input: bool, flat: &[u32]) -> Result<Vec<Element>, String> {
@@ -267,13 +279,14 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         mesh_in_region: false,
     };
     let latches = if state.quad.is_some() { quad::loops::latches(&em.insns) } else { BTreeMap::new() };
-    let mut active_loop = None;
+    let mut driver_guard = None;
+    let mut active_loops: Vec<quad::loops::Frame> = Vec::new();
     let mut predicated: Vec<resource_region::Frame> = Vec::new();
     let mut nested_kill: Option<quad::GuardedKill> = None;
     let mut vertex_guard: Option<branch::Scope> = None;
     let mut forward = branch::Forward::default();
     let first = if em.insns.iter().any(|op| branch::conditional(op) || op.mnemonic == "s_branch")
-        || em.insns.iter().any(|op| resources::bit_atomic(op) || resources::image_update(op))
+        || em.insns.iter().any(|op| resources::buffer_atomic(op) || resources::image_update(op))
         || ex.stage == Stage::Vertex && em.insns.iter().any(|op| op.mnemonic == "buffer_store_dword")
         || em.insns.iter().any(|op| op.mnemonic == "s_cbranch_execz")
             && em
@@ -342,35 +355,49 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 block = forward.enter(&mut l, block, &mut state)?;
             }
         }
-        if let Some((latch, header)) = active_loop
-            && latch == i
-        {
-            let q = state.quad.as_ref().expect("pixel loop");
-            let (exit, repeat) = q.loop_latch(&mut l, block, header, &state.defined)?;
+        if active_loops.last().is_some_and(|frame| frame.latch == i) {
+            let frame = active_loops.pop().expect("pixel loop latch");
+            let (exit, repeat) = frame.finish(&mut l, block, &mut state)?;
             block = exit;
             input_use |= l.body.input_mask(repeat, &loads);
             bary_use |= l.body.input_mask(repeat, &bary_loads);
-            active_loop = None;
             continue;
         }
         if let Some(&latch) = latches.get(&i)
-            && active_loop.is_none()
+            && active_loops.last().is_none_or(|frame| latch < frame.latch)
             && partials.is_empty()
-            && predicated.is_empty()
+            && predicated.last().is_none_or(|frame| frame.region.target > latch)
             && nested_kill.is_none()
             && forward.next().is_none_or(|next| next > latch)
-            && let Some(header) =
-                state.quad.as_mut().and_then(|q| q.loop_header(&mut l, block, latch, &mut state.defined))
+            && let Some(frame) = quad::loops::begin(
+                &mut l,
+                block,
+                latch,
+                &mut state,
+                driver_guard.filter(|(at, _)| *at == block).map(|(_, bit)| bit),
+                active_loops.last().map_or(&[], |frame| frame.stable_samples.as_slice()),
+            )
         {
-            active_loop = Some((latch, header));
-            block = header;
+            block = frame.header;
+            active_loops.push(frame);
         }
         // The rest of this path can only compute lane-local values and export.
         // Helpers cannot contribute to a covered lane or become covered again.
         l.unmasked_pixel_output =
             i >= export_tail && forward.next().is_none() && state.quad.as_ref().is_some_and(quad::QuadExec::can_export);
+        if (kill::supported_comparison(ins) || ins.mnemonic.starts_with("s_and_saveexec_"))
+            && let Some(q) = &mut state.quad
+        {
+            q.remember_full_exec(&state.defined);
+            if l.body.quad_masks.contains_key(&q.coverage()) {
+                q.remember_definitions(&state.defined);
+            }
+        }
         if branch::invalidates_condition(ins) {
             state.defined.remove(&Reg::Scc);
+            if let Some(q) = &mut state.quad {
+                q.clear_condition();
+            }
         }
         // A pure VGPR write with no active lanes changes neither the register
         // nor a pending interpolation pair. Scalar instructions still run.
@@ -474,6 +501,30 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         {
             return Err("direct: scalar select needs a defined uniform SCC".into());
         }
+        if let Some(frame) = active_loops.last().filter(|frame| frame.changing_exec)
+            && (kill::supported_comparison(ins) || ins.mnemonic.starts_with("s_and_saveexec_"))
+        {
+            let q = state.quad.as_mut().expect("pixel loop");
+            // The two arms partition this trip's entry mask. Keep the
+            // incoming vector versions for lanes taking the complement.
+            let mut limit = frame.latch - 1;
+            if let Some(next) = forward.next() {
+                limit = limit.min(next.saturating_sub(1));
+            }
+            if let Some(parent) = predicated.last() {
+                let end = parent.region.skip.map_or(parent.region.target, |skip| skip.end);
+                limit = limit.min(end.saturating_sub(1));
+            }
+            if let Some(region) =
+                q.predicated(&mut l, block, &mut state.defined, quad::RegionMode::LoopArms, Some(limit))?
+            {
+                resource_region::push(&mut predicated, region, forward.next(), false)?;
+                continue;
+            }
+            if q.loop_selection(&mut l, block, ins, &mut state.defined)? {
+                continue;
+            }
+        }
         if ex.stage == Stage::Vertex
             && !merged
             && vertex_guard.is_none()
@@ -487,7 +538,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             }
             let target = branch::target(&em.insns, ins)?;
             if target <= i {
-                return Err("direct: backward raster jump".into());
+                return Err(format!("direct: backward raster jump at {:#x}", ins.offset));
             }
             forward.add(branch::Scope::jump(&mut l, block, &state, target));
             forward.ended();
@@ -497,6 +548,20 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             }
             continue;
         }
+        if ins.mnemonic == "s_cbranch_execz" && ins.aux.imm > 0 && state.quad.as_ref().is_some_and(|q| !q.nonempty()) {
+            let target = branch::target(&em.insns, ins)?;
+            if active_loops.last().is_none_or(|frame| target <= frame.latch)
+                && state.quad.as_ref().expect("pixel mask").bounded_region(&mut l, block, i + 1, target)
+            {
+                let active = state.quad.as_ref().expect("pixel loop guard").quad_active(&mut l, block);
+                input_use |= l.body.input_mask(active, &loads);
+                bary_use |= l.body.input_mask(active, &bary_loads);
+                let (scope, inside) = branch::Scope::guard_quads(&mut l, block, &state, target, active);
+                forward.add(scope);
+                block = inside;
+                continue;
+            }
+        }
         // The all-dead edge terminated before we reached this instruction.
         if ins.mnemonic == "s_cbranch_execz" && state.quad.as_ref().is_some_and(quad::QuadExec::nonempty) {
             branch::target(&em.insns, ins)?;
@@ -505,6 +570,16 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         if branch::conditional(ins) {
             if !partials.is_empty() {
                 return Err("direct: pending interpolation crosses a scalar branch".into());
+            }
+            let target = branch::target(&em.insns, ins)?;
+            if let Some((active, driver)) = state.quad.as_ref().and_then(|q| q.driver_guard(&mut l, block, target)) {
+                input_use |= l.body.input_mask(active, &loads);
+                bary_use |= l.body.input_mask(active, &bary_loads);
+                let (scope, inside) = branch::Scope::guard_driver(&mut l, block, &state, target, active);
+                driver_guard = Some((inside, driver));
+                forward.add(scope);
+                block = inside;
+                continue;
             }
             if let Some(end) = state
                 .quad
@@ -517,10 +592,11 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 continue;
             }
             let target = branch::target(&em.insns, ins)?;
-            let guarded = state
-                .quad
-                .as_ref()
-                .is_some_and(|q| predicated.iter().any(|frame| frame.guarded_exec == Some(q.coverage())));
+            let guarded = state.quad.as_ref().is_some_and(|q| {
+                predicated.iter().any(|frame| frame.guarded_exec == Some(q.coverage()))
+                    || forward.guards_exec(q.coverage())
+                    || active_loops.last().is_some_and(|frame| frame.guards_exec(i))
+            });
             let (scope, inside) = branch::Scope::begin_guarded(&mut l, block, &state, target, guarded)?;
             forward.add(scope);
             block = inside;
@@ -580,8 +656,14 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 .quad
                 .as_mut()
                 .ok_or_else(|| format!("direct: unsupported {:?} EXEC region at {:#x}", ex.stage, ins.offset))?;
-            let region = q.predicated(&mut l, block, &mut state.defined, false)?;
-            let shared = region.is_none() && predicated.last().is_some_and(|frame| frame.region.alternate.is_none());
+            let region = q.predicated(&mut l, block, &mut state.defined, quad::RegionMode::Fixed, forward.next())?;
+            // A uniform edge can enter the parent before its restore. In that
+            // case the nested selection must join with the incoming EXEC at
+            // that edge, so track its mask through the normal CFG instead.
+            let shared = region.is_none()
+                && predicated.last().is_some_and(|frame| {
+                    frame.region.alternate.is_none() && forward.next().is_none_or(|next| frame.region.target <= next)
+                });
             let region = if shared {
                 q.narrow_chain(
                     &mut l,
@@ -644,9 +726,13 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 continue;
             }
             if partials.is_empty()
-                && let Some(region) = q.predicated(&mut l, block, &mut state.defined, true)?
+                && let Some(region) =
+                    q.predicated(&mut l, block, &mut state.defined, quad::RegionMode::General, forward.next())?
             {
                 resource_region::push(&mut predicated, region, forward.next(), false)?;
+                continue;
+            }
+            if partials.is_empty() && q.bounded_selection(&mut l, block, &mut state.defined)? {
                 continue;
             }
             if let Some(next) = forward.next().filter(|&next| next <= i + 2) {
@@ -674,13 +760,33 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             bary_use |= l.body.input_mask(killed, &bary_loads);
             continue;
         }
+        if let Some(q) = &mut state.quad
+            && let Some((killed, alive)) = kill::mask_guarded(&mut l, block, q, &mut state.defined)?
+        {
+            state.discard = Some(state.discard.map_or(killed, |prior| l.either(block, prior, killed)));
+            input_use |= l.body.input_mask(killed, &loads);
+            bary_use |= l.body.input_mask(killed, &bary_loads);
+            block = branch::surviving_wave(&mut l, block, alive);
+            instructions.next();
+            continue;
+        }
+        if let Some(frame) = active_loops.last().filter(|frame| frame.lane_read == Some(i)) {
+            state.quad.as_mut().expect("pixel waterfall").waterfall_lane_read(
+                &mut l,
+                block,
+                ins,
+                frame.grouped_waterfall(),
+                &mut state.defined,
+            )?;
+            continue;
+        }
         if let Some(quad) = &mut state.quad
             && (quad.first_lane(
                 &mut l,
                 block,
                 ins,
                 &mut state.defined,
-                predicated.iter().any(|frame| frame.guard.is_some()),
+                predicated.iter().any(|frame| frame.guard.is_some()) || forward.guards_exec(quad.coverage()),
             )? || quad.instruction(&mut l, block, ins, &mut state.defined, &mut state.packs)?)
         {
             state.bary_overwritten |= matches!(ins.dst.as_slice(), [Opnd::Vgpr(0 | 1)]);
@@ -718,13 +824,13 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             if !state
                 .quad
                 .as_ref()
-                .is_some_and(|q| q.covered() || ins.mnemonic == "image_atomic_umin" && q.covered_mask(&mut l))
+                .is_some_and(|q| q.covered() || resources::texture_atomic(ins) && q.covered_mask(&mut l))
                 && !predicated.iter().any(|frame| frame.region.covered())
             {
                 return Err("direct: raster texture stores need a mask restricted to covered pixels".into());
             }
-            let (next, dependencies) = if ins.mnemonic == "image_atomic_umin" {
-                resources::texture_min(&mut l, block, ins, &state.defined)?
+            let (next, dependencies) = if resources::texture_atomic(ins) {
+                resources::texture_atomic_update(&mut l, block, ins, &state.defined)?
             } else {
                 resources::texture_write(&mut l, block, ins, &state.defined)?
             };
@@ -735,8 +841,25 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             block = next;
             continue;
         }
-        if resources::bit_atomic(ins) {
-            if ex.stage != Stage::Pixel || !predicated.iter().any(|frame| frame.region.covered()) {
+        if ex.stage == Stage::Pixel && ins.mnemonic == "buffer_store_format_xyzw" {
+            if !state.quad.as_ref().is_some_and(|q| q.covered_mask(&mut l))
+                && !predicated.iter().any(|frame| frame.region.covered())
+            {
+                return Err("direct: pixel typed store needs covered lanes".into());
+            }
+            let (next, dependencies) = resources::typed_store(&mut l, block, ins, &state.defined)?;
+            for value in dependencies {
+                input_use |= l.body.input_mask(value, &loads);
+                bary_use |= l.body.input_mask(value, &bary_loads);
+            }
+            block = next;
+            continue;
+        }
+        if resources::buffer_atomic(ins) {
+            if ex.stage != Stage::Pixel
+                || !(predicated.iter().any(|frame| frame.region.covered())
+                    || state.quad.as_ref().is_some_and(|q| q.covered_mask(&mut l)))
+            {
                 return Err("direct: raster UAV updates need a mask restricted to covered pixels".into());
             }
             let (next, dependencies) = resources::structured_write(&mut l, block, ins, &state.defined)?;
@@ -863,7 +986,13 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         }
         if ins.enc == Enc::Exp {
             if state.quad.as_ref().is_some_and(|q| !q.can_export()) {
-                return Err("direct: raster export with a conditional pixel mask".into());
+                if !terminal_exports(&em.insns, i) || state.defined.keys().any(|reg| matches!(reg, Reg::Output(..))) {
+                    return Err("direct: raster export with a conditional pixel mask".into());
+                }
+                let killed = state.quad.as_mut().expect("pixel mask").terminal_coverage(&mut l, block)?;
+                input_use |= l.body.input_mask(killed, &loads);
+                bary_use |= l.body.input_mask(killed, &bary_loads);
+                state.discard = Some(state.discard.map_or(killed, |prior| l.either(block, prior, killed)));
             }
             let target = ins.aux.imm;
             if ex.stage == Stage::Pixel && target == 9 && ins.aux.mask == 0 {
@@ -929,6 +1058,14 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         if matches!(ins.mnemonic.as_str(), "s_waitcnt" | "s_nop" | "v_nop" | "s_inst_prefetch") {
             continue;
         }
+        if let Some(q) = &mut state.quad
+            && q.covered_alu(&mut l, block, ins, &mut state.defined)?
+        {
+            state.bary_overwritten |= matches!(ins.dst.as_slice(), [Opnd::Vgpr(0 | 1)]);
+            continue;
+        }
+        let prior_scc = l.body.read(Reg::Scc, block);
+        let result_kind = alu::result_kind(ins, &state.defined);
         let reg = if let Some(q) = &mut state.quad
             && let Some(reg) = q.uniform_alu(&mut l, block, ins, &state.defined)?
         {
@@ -937,8 +1074,18 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             l.raster_alu(block, ins, &state.defined)?
         };
         state.bary_overwritten |= matches!(reg, Reg::V(0 | 1));
-        state.defined.insert(reg, Defined::Word);
-        if matches!(ins.mnemonic.as_str(), "s_sub_i32" | "s_min_i32") {
+        let numeric_mask = reg == Reg::VccLo && alu::scalar_word_alu(ins);
+        state.defined.insert(reg, if numeric_mask { Defined::WaveUniform } else { result_kind });
+        if alu::vector_pair(ins)
+            && let Reg::V(n) = reg
+        {
+            state.defined.insert(Reg::V(n + 1), Defined::Word);
+        }
+        if reg == Reg::VccLo && !numeric_mask && !em.one_word_vector_mask() {
+            state.defined.remove(&Reg::VccHi);
+        }
+        let current_scc = l.body.read(Reg::Scc, block);
+        if !l.body.same_value(prior_scc, current_scc) {
             state.defined.insert(Reg::Scc, Defined::Word);
         }
         if matches!(reg, Reg::S(_))
@@ -971,216 +1118,6 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
     }
     ir::define(&mut l.dx, main, l.body);
     Ok(l.dx.finish_raster(main, &raster))
-}
-
-impl Lowering<'_, '_> {
-    fn capture_output(
-        &mut self,
-        block: usize,
-        row: usize,
-        col: usize,
-        value: Value,
-        defined: &mut BTreeMap<Reg, Defined>,
-    ) {
-        let reg = Reg::Output(u8::try_from(row).expect("raster row"), u8::try_from(col).expect("raster component"));
-        self.body.write(reg, block, value);
-        defined.insert(reg, Defined::Word);
-    }
-
-    fn raster_return(
-        &mut self,
-        block: usize,
-        raster: &mut Raster,
-        state: &branch::State,
-        loads: &HashMap<Value, u128>,
-        bary_loads: &HashMap<Value, u128>,
-    ) -> Result<(u128, u128), String> {
-        let (mut input_use, mut bary_use) = (0, 0);
-        if let Some(killed) = state.discard {
-            kill::discard(self, block, killed);
-        }
-        for (row, e) in (0u8..).zip(&mut raster.outputs) {
-            for col in 0..e.columns {
-                let output = Reg::Output(row, col);
-                if !state.defined.contains_key(&output) {
-                    return Err("direct: raster output component has no export".into());
-                }
-                let v = self.body.read(output, block);
-                if self.em.ex.stage == Stage::Vertex && e.semantic == 3 {
-                    self.body.precise(v);
-                }
-                let mask = self.body.input_mask(v, loads);
-                input_use |= mask;
-                bary_use |= self.body.input_mask(v, bary_loads);
-                for (n, dep) in raster.dependencies.iter_mut().enumerate() {
-                    if e.allocated() && mask & (1 << n) != 0 {
-                        *dep |= 1 << (e.register * 4 + e.first + col);
-                    }
-                }
-                e.used |= 1 << col;
-                self.raster_output(block, row, col, e.component, v);
-            }
-        }
-        self.body.push(block, Instruction::Return(None), None);
-        Ok((input_use, bary_use))
-    }
-
-    fn export_parameter(
-        &mut self,
-        block: usize,
-        ins: &Insn,
-        outputs: &[Element],
-        initialized: &mut BTreeMap<Reg, Defined>,
-    ) -> Result<(), String> {
-        let target = ins.aux.imm;
-        // A position-only vertex program may still issue the hardware's
-        // PARAM0 export. Its output signature exposes no parameter to a PS.
-        if target == 32 && outputs.len() == 1 && outputs[0].semantic == 3 && self.em.out_params.is_empty() {
-            return Ok(());
-        }
-        let param = self
-            .em
-            .out_params
-            .get(usize::try_from(target - 32).expect("parameter"))
-            .ok_or("direct: unmapped parameter export")?;
-        if ins.aux.imm2 & 1 != 0 {
-            return Err("direct: compressed vertex parameter export".into());
-        }
-        for (row, e) in outputs.iter().enumerate().filter(|(_, e)| e.semantic == 0) {
-            for col in 0..e.columns {
-                let Some((chan, high)) = param.channel(u32::from(e.register), usize::from(e.first + col)) else {
-                    continue;
-                };
-                if ins.aux.mask & (1 << chan) == 0 {
-                    continue;
-                }
-                let src = ins.src.get(chan).ok_or("direct: incomplete parameter export")?;
-                self.check_raster_operand(src, initialized)?;
-                let mut bits = self.read(block, src)?;
-                if let Some(high) = high {
-                    if high {
-                        let shift = self.dx.i32(16);
-                        bits = self.bin(block, BinOp::LShr, bits, shift);
-                    }
-                    let f = self.half_to_f32(block, bits);
-                    bits = self.as_bits(block, f);
-                }
-                self.capture_output(block, row, usize::from(col), bits, initialized);
-            }
-        }
-        Ok(())
-    }
-
-    fn interpolate(
-        &mut self,
-        block: usize,
-        ins: &Insn,
-        second: &Insn,
-        inputs: &[Element],
-        loads: &mut HashMap<Value, u128>,
-    ) -> Result<Reg, String> {
-        if self.em.ex.stage != Stage::Pixel
-            || ins.enc != Enc::Vinterp
-            || ins.op != 0
-            || second.enc != Enc::Vinterp
-            || second.op != 1
-            || ins.dst != second.dst
-            || ins.aux.imm != second.aux.imm
-            || ins.aux.imm2 != second.aux.imm2
-            || ins.src != [Opnd::Vgpr(0)]
-            || second.src != [Opnd::Vgpr(1)]
-            || ins.dst == [Opnd::Vgpr(1)]
-            || crate::meta::ps_input_enable(&self.em.ex.fssm).is_none_or(|bits| bits & 3 != 2)
-        {
-            return Err("direct: raster interpolation needs an unmodified perspective-center pair".into());
-        }
-        let attr = usize::try_from(ins.aux.imm).map_err(|_| "direct: invalid raster attribute")?;
-        let Some(Param::Full(row)) = self.em.ps_attrs.get(attr) else {
-            return Err("direct: unresolved raster attribute".into());
-        };
-        let col = u8::try_from(ins.aux.imm2).map_err(|_| "direct: invalid raster channel")?;
-        let (id, field) = sig_lookup(&self.em.ex.input_sig, *row, usize::from(col))
-            .ok_or("direct: missing raster input component")?;
-        let e = &inputs[id];
-        if e.component != 3
-            || e.interpolation != 2
-            || e.name.contains("_centroid")
-            || self.em.flat_attrs.contains(&attr)
-        {
-            return Err("direct: unsupported raster interpolation signature".into());
-        }
-        let value = self.raster_input(
-            block,
-            u8::try_from(id).expect("signature ID"),
-            u8::try_from(field).expect("component"),
-            e,
-            loads,
-        );
-        let reg = self.reg(ins.dst.first().ok_or("direct: missing interpolation destination")?)?;
-        self.write_vector(block, &ins.dst[0], value)?;
-        Ok(reg)
-    }
-
-    fn check_raster_operand(&self, op: &Opnd, initialized: &BTreeMap<Reg, Defined>) -> Result<(), String> {
-        if matches!(op, Opnd::ConstInt(_) | Opnd::Literal(_) | Opnd::ConstF32(_))
-            || matches!(op, Opnd::Vgpr(_) | Opnd::Sgpr(_))
-                && matches!(
-                    initialized.get(&self.reg(op)?),
-                    Some(
-                        Defined::Word
-                            | Defined::WaveUniform
-                            | Defined::BufferCount
-                            | Defined::HeapDescriptor(1..=3)
-                            | Defined::Descriptor(1..=3),
-                    )
-                )
-        {
-            return Ok(());
-        }
-        if matches!(op, Opnd::VccLo) && matches!(initialized.get(&Reg::VccLo), Some(Defined::Word)) {
-            return Ok(());
-        }
-        Err(format!("direct: unbound raster operand {op:?} at {:#x}", self.em.insns[self.current].offset))
-    }
-    fn raster_input(&mut self, block: usize, row: u8, col: u8, e: &Element, loads: &mut HashMap<Value, u128>) -> Value {
-        let vertex = self.dx.undef(self.dx.t.i32);
-        self.raster_vertex_input(block, (row, col), e, vertex, loads)
-    }
-
-    fn raster_vertex_input(
-        &mut self,
-        block: usize,
-        (row, col): (u8, u8),
-        e: &Element,
-        vertex: Value,
-        loads: &mut HashMap<Value, u128>,
-    ) -> Value {
-        let (i32, i8, f32) = (self.dx.t.i32, self.dx.t.i8, self.dx.t.f32);
-        let (name, ty) = if e.component == 3 { ("dx.op.loadInput.f32", f32) } else { ("dx.op.loadInput.i32", i32) };
-        let f = self.dx.op(name, ty, &[i32, i32, i8, i32], &[Attr::NoUnwind, Attr::ReadNone]);
-        let id = self.dx.i32(u32::from(row));
-        let zero = self.dx.i32(0);
-        let c = self.dx.int(i8, i64::from(col));
-        let call = self.dx.call(f, 4, &[id, zero, c, vertex]);
-        let raw = self.body.push(block, call, Some(ty));
-        let bit = if e.allocated() { e.register * 4 + e.first + col } else { col };
-        loads.insert(raw, 1 << bit);
-        if e.component == 3 { self.as_bits(block, raw) } else { raw }
-    }
-    fn raster_output(&mut self, block: usize, row: u8, col: u8, component: u8, v: Value) {
-        let (i32, i8, f32) = (self.dx.t.i32, self.dx.t.i8, self.dx.t.f32);
-        let (name, ty, value) = if component == 3 {
-            ("dx.op.storeOutput.f32", f32, self.as_float(block, v))
-        } else {
-            ("dx.op.storeOutput.i32", i32, v)
-        };
-        let f = self.dx.op(name, self.dx.t.void, &[i32, i32, i8, ty], &[Attr::NoUnwind]);
-        let id = self.dx.i32(u32::from(row));
-        let zero = self.dx.i32(0);
-        let c = self.dx.int(i8, i64::from(col));
-        let call = self.dx.call(f, 5, &[id, zero, c, value]);
-        self.body.push(block, call, None);
-    }
 }
 
 #[cfg(test)]

@@ -2,12 +2,17 @@
 //! The SCC branch skips those exports when the entire wave is dead.
 use super::*;
 
+fn scheduling(code: &[Insn]) -> &[Insn] {
+    let start = code.iter().position(|op| !matches!(op.mnemonic.as_str(), "s_waitcnt" | "s_nop" | "v_nop"));
+    &code[start.unwrap_or(code.len())..]
+}
+
 pub(super) fn supported_comparison(cmp: &Insn) -> bool {
     (cmp.enc == Enc::Vopc || cmp.enc == Enc::Vop3 && cmp.dst == [Opnd::ExecLo])
-        && cmp.aux.sdwa.is_none()
+        && (cmp.aux.sdwa.is_none() || alu::sdwa_comparison(cmp))
         && cmp.mnemonic.starts_with("v_cmpx_")
         && !cmp.mnemonic.contains("_class_")
-        && ["_f32", "_u32", "_i32", "_u64", "_i64"].iter().any(|suffix| cmp.mnemonic.ends_with(suffix))
+        && ["_f32", "_f16", "_u32", "_i32", "_u64", "_i64"].iter().any(|suffix| cmp.mnemonic.ends_with(suffix))
 }
 
 /// Compare under the current EXEC. A 64-bit register operand consumes both
@@ -21,29 +26,7 @@ pub(super) fn compare(
     if !supported_comparison(cmp) {
         return Err("direct: unsupported pixel kill selection".into());
     }
-    for src in &cmp.src[..2] {
-        l.check_raster_operand(src, defined)?;
-        if cmp.mnemonic.ends_with("64") {
-            match *src {
-                Opnd::Vgpr(n) => l.check_raster_operand(
-                    &Opnd::Vgpr(n.checked_add(1).ok_or("direct: pixel compare pair overflows v255")?),
-                    defined,
-                )?,
-                Opnd::Sgpr(n @ 0..=104) => l.check_raster_operand(&Opnd::Sgpr(n + 1), defined)?,
-                Opnd::ConstInt(_) | Opnd::ConstF32(_) | Opnd::Literal(_) => {}
-                Opnd::Sgpr(_)
-                | Opnd::VccLo
-                | Opnd::VccHi
-                | Opnd::ExecLo
-                | Opnd::ExecHi
-                | Opnd::M0
-                | Opnd::Scc
-                | Opnd::Null
-                | Opnd::Raw(_)
-                | Opnd::Temp(_) => return Err("direct: undefined pixel compare register pair".into()),
-            }
-        }
-    }
+    l.raster_compare_operands(cmp, defined)?;
     l.instruction(l.current, block)?;
     Ok(l.body.read(Reg::ExecLo, block))
 }
@@ -77,7 +60,9 @@ pub(super) fn lower(
     let target = branch.pc() + 4 + 4 * branch.aux.imm;
     let Some(jump) = tail.iter().position(|op| op.pc() == target) else { return Ok(None) };
     let (stores, empty) = tail.split_at(jump);
-    let [restore, null, end, ..] = empty else { return Ok(None) };
+    let [restore, rest @ ..] = scheduling(empty) else { return Ok(None) };
+    let [null, rest @ ..] = scheduling(rest) else { return Ok(None) };
+    let [end, ..] = scheduling(rest) else { return Ok(None) };
     let [body @ .., last, done] = stores else { return Ok(None) };
     if done.mnemonic != "s_endpgm"
         || last.enc != Enc::Exp
@@ -120,9 +105,27 @@ pub(super) fn guarded(
     let reg = survivor_register(l, l.current)?;
     let narrow = crate::meta::pixel_wave32(&l.em.ex.fssm);
     let cmp = &l.em.insns[l.current];
-    let selected = quad.select_kill(l, block, cmp, defined)?;
+    let selected = quad.select_survivor_kill(l, block, cmp, reg, defined)?;
     let (killed, alive) = quad.survivor_guard(l, block, reg, if narrow { 1 } else { 2 }, selected, defined)?;
     Ok((killed, alive))
+}
+
+/// A prior selection may compute a kill mask through ordinary EXEC
+/// arithmetic. Its subtraction and terminal null edge have the same coverage
+/// semantics as the compare immediately preceding a conventional discard.
+pub(super) fn mask_guarded(
+    l: &mut Lowering,
+    block: usize,
+    quad: &mut quad::QuadExec,
+    defined: &mut BTreeMap<Reg, Defined>,
+) -> Result<Option<(Value, Value)>, String> {
+    let at = l.current;
+    if at == 0 || !matches!(l.em.insns[at].mnemonic.as_str(), "s_andn2_b32" | "s_andn2_b64") {
+        return Ok(None);
+    }
+    let Ok(reg) = survivor_register(l, at - 1) else { return Ok(None) };
+    let words = if crate::meta::pixel_wave32(&l.em.ex.fssm) { 1 } else { 2 };
+    quad.survivor_guard_after(l, block, reg, words, quad.coverage(), defined, at + 2).map(Some)
 }
 
 /// Check the subtraction, all-dead branch and terminating null export.
@@ -159,7 +162,9 @@ pub(super) fn survivor_register(l: &Lowering, at: usize) -> Result<u8, String> {
         }
         other => other,
     };
-    let [restore, null, end, ..] = skipped else { return Err(why()) };
+    let [restore, rest @ ..] = scheduling(skipped) else { return Err(why()) };
+    let [null, rest @ ..] = scheduling(rest) else { return Err(why()) };
+    let [end, ..] = scheduling(rest) else { return Err(why()) };
     if restore.mnemonic != mov
         || restore.src != [*keep]
         || restore.dst != [Opnd::ExecLo]

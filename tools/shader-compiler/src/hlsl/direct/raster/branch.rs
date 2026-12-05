@@ -11,6 +11,31 @@ pub(super) fn target(insns: &[Insn], branch: &Insn) -> Result<usize, String> {
     insns.binary_search_by_key(&pc, Insn::pc).map_err(|_| "direct: raster branch target is not an instruction".into())
 }
 
+/// Instructions reachable along an arm before its join. Physical layout can
+/// contain an alternate arm that an unconditional edge bypasses completely.
+fn arm_instructions(code: &[Insn], start: usize, end: usize) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(at) = pending.pop() {
+        if at < start || at >= end || !seen.insert(at) {
+            continue;
+        }
+        let ins = &code[at];
+        let jump = ins.mnemonic == "s_branch";
+        if jump || ins.mnemonic.starts_with("s_cbranch_") {
+            let Ok(to) = target(code, ins) else { return (start..end).collect() };
+            if to < start {
+                return (start..end).collect();
+            }
+            pending.push(to);
+        }
+        if !jump && !matches!(ins.mnemonic.as_str(), "s_endpgm" | "s_setpc_b64") {
+            pending.push(at + 1);
+        }
+    }
+    seen
+}
+
 pub(super) fn invalidates_condition(ins: &Insn) -> bool {
     matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc)
         && !matches!(
@@ -70,6 +95,8 @@ pub(super) struct Scope {
     after: usize,
     other_arm: State,
     other_predecessor: usize,
+    quad_guard: bool,
+    keep_vectors: bool,
 }
 
 impl Scope {
@@ -123,12 +150,51 @@ impl Scope {
 
     pub fn guard(l: &mut Lowering, block: usize, state: &State, target: usize, condition: Value) -> (Self, usize) {
         let (inside, after) = fork(l, block, condition);
-        (Self { start: l.current, target, after, other_arm: state.clone(), other_predecessor: block }, inside)
+        (
+            Self {
+                start: l.current,
+                target,
+                after,
+                other_arm: state.clone(),
+                other_predecessor: block,
+                quad_guard: false,
+                keep_vectors: true,
+            },
+            inside,
+        )
+    }
+
+    pub fn guard_quads(
+        l: &mut Lowering,
+        block: usize,
+        state: &State,
+        target: usize,
+        condition: Value,
+    ) -> (Self, usize) {
+        let (mut scope, inside) = Self::guard(l, block, state, target, condition);
+        scope.quad_guard = true;
+        (scope, inside)
+    }
+
+    pub fn guard_driver(
+        l: &mut Lowering,
+        block: usize,
+        state: &State,
+        target: usize,
+        condition: Value,
+    ) -> (Self, usize) {
+        let (mut scope, inside) = Self::guard_quads(l, block, state, target, condition);
+        // Empty remaining lanes do not imply empty incoming EXEC: the last
+        // retired lanes may still be active on the skipped edge.
+        scope.keep_vectors = false;
+        (scope, inside)
     }
 
     fn scalar_writes(&self, l: &Lowering, end: usize) -> BTreeSet<Reg> {
         let mut written = BTreeSet::new();
-        for ins in &l.em.insns[self.start + 1..end] {
+        for at in arm_instructions(&l.em.insns, self.start + 1, end) {
+            let ins = &l.em.insns[at];
+            written.extend(alu::carry_writes(ins, crate::meta::pixel_wave32(&l.em.ex.fssm)));
             if let Some(Opnd::Sgpr(n)) = ins.dst.first() {
                 let width = if ins.enc == Enc::Smem {
                     1 << (ins.op % 8)
@@ -161,13 +227,20 @@ impl Scope {
 
     pub fn close_resource_arm(self, l: &mut Lowering, block: usize, state: &mut State) -> Result<usize, String> {
         let mut writes = self.scalar_writes(l, self.target);
-        for ins in &l.em.insns[self.start + 1..self.target] {
-            if ins.dst == [Opnd::VccLo] {
+        for at in arm_instructions(&l.em.insns, self.start + 1, self.target) {
+            let ins = &l.em.insns[at];
+            if alu::writes_vcc(ins) {
                 writes.extend([Reg::VccLo, Reg::VccHi]);
             }
             if invalidates_condition(ins) || ins.dst == [Opnd::Scc] {
                 writes.insert(Reg::Scc);
             }
+        }
+        if self.keep_vectors
+            && let (Some(after), Some(before)) = (&state.quad, &self.other_arm.quad)
+        {
+            let preserved = after.guard_identity_writes(l, before);
+            writes.retain(|reg| !preserved.contains(reg));
         }
         let block = self.merge(l, block, state, false)?;
         state.defined.retain(|reg, _| !writes.contains(reg));
@@ -181,7 +254,15 @@ impl Scope {
         let after = l.body.add_block();
         l.body.push(block, Instruction::Branch(after.try_into().expect("raster block")), None);
         l.body.add_edge(block, after);
-        Self { start: l.current, target, after, other_arm: state.clone(), other_predecessor: block }
+        Self {
+            start: l.current,
+            target,
+            after,
+            other_arm: state.clone(),
+            other_predecessor: block,
+            quad_guard: false,
+            keep_vectors: true,
+        }
     }
 
     /// Resume the first incoming edge when the preceding instruction has no fallthrough.
@@ -216,7 +297,21 @@ impl Scope {
     }
 
     pub fn close(self, l: &mut Lowering, block: usize, state: &mut State) -> Result<usize, String> {
-        self.merge(l, block, state, true)
+        if self.quad_guard {
+            // Every selected lane executed this bounded arm. A quad on the
+            // skipped edge has empty EXEC, so these definitions remain valid
+            // for the joined mask, but scalar writes cannot escape the arm.
+            let vectors: Vec<_> = state
+                .defined
+                .iter()
+                .filter_map(|(&reg, &kind)| (self.keep_vectors && matches!(reg, Reg::V(_))).then_some((reg, kind)))
+                .collect();
+            let block = self.close_resource_arm(l, block, state)?;
+            state.defined.extend(vectors);
+            Ok(block)
+        } else {
+            self.merge(l, block, state, true)
+        }
     }
 
     fn merge(mut self, l: &mut Lowering, block: usize, state: &mut State, wave_uniform: bool) -> Result<usize, String> {
@@ -262,6 +357,14 @@ impl Forward {
         self.pending.entry(scope.target).or_default().push(scope);
     }
 
+    pub fn guards_exec(&self, exec: Value) -> bool {
+        self.pending.values().flatten().any(|scope| {
+            scope.quad_guard
+                && scope.keep_vectors
+                && scope.other_arm.quad.as_ref().is_some_and(|q| q.coverage() == exec)
+        })
+    }
+
     pub fn next(&self) -> Option<usize> {
         self.pending.first_key_value().map(|(&index, _)| index)
     }
@@ -300,6 +403,13 @@ pub(super) fn merge_defs(
                     && matches!(value, Defined::Word | Defined::WaveUniform | Defined::LowHalf)
                     || matches!(reg, Reg::S(_) | Reg::Scc) && matches!(value, Defined::Word));
         };
+        // A numeric VCC word holds packed guest bits; a normalized predicate
+        // holds this invocation's bit. They cannot acquire one shared meaning.
+        if *reg == Reg::VccLo
+            && matches!((*value, *prior), (Defined::Word, Defined::WaveUniform) | (Defined::WaveUniform, Defined::Word))
+        {
+            return false;
+        }
         match (*value, *prior) {
             (Defined::WaveUniform, Defined::WaveUniform) => true,
             (Defined::Word | Defined::WaveUniform, Defined::Word) | (Defined::Word, Defined::WaveUniform) => {

@@ -61,3 +61,68 @@ fn whole_quad_mode_preserves_the_set_of_reachable_quads() {
     assert!(proof(&[0xbefe097e], true));
     assert!(!proof(&[0xbefe0a14], false)); // expanding a mask from outside the region
 }
+
+#[test]
+fn loop_back_edges_keep_only_bounds_that_hold_on_every_trip() {
+    // Save the entry mask, repeatedly narrow it, then restore the local save.
+    assert!(proof(&[0xbe96047e, 0x7d840e80, 0x87fe6a7e, 0xbf85fffd, 0xbefe0416], false));
+    assert!(proof(&[0xbe96037e, 0x7d840e80, 0x877e6a7e, 0xbf85fffd, 0xbefe0316], true));
+    // The back edge can overwrite the saved upper word before the next use.
+    assert!(!proof(&[0xbe96047e, 0xbefe0416, 0xbe9703c1, 0xbf85fffd], false));
+    // A value available only from a back edge cannot initialize the first trip.
+    assert!(!proof(&[0xbefe0416, 0xbe96047e, 0xbf85fffd], false));
+}
+
+#[test]
+fn a_remaining_mask_must_bound_vector_work_on_every_trip() {
+    let decode = |words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        crate::rdna2::disassemble(&bytes)
+    };
+    let bounded_code = decode(&[0xbefe0414, 0x7e10028b, 0xbf85fffd, 0xbf800000]);
+    assert!(bounded_driver(&bounded_code, 0, 3, false, 20));
+    let unbounded_code = decode(&[0xbefe0428, 0x7e10028b, 0xbf85fffd, 0xbf800000]);
+    assert!(!bounded_driver(&unbounded_code, 0, 3, false, 20));
+    let late_assignment = decode(&[0x7e10028b, 0xbefe0414, 0xbf85fffd, 0xbf800000]);
+    assert!(!bounded_driver(&late_assignment, 0, 3, false, 20));
+}
+
+#[test]
+fn a_terminal_all_dead_null_edge_does_not_widen_the_continuing_region() {
+    let words: [u32; 9] =
+        [0x8a847e04, 0xbf840003, 0x7e100297, 0xbf800000, 0xbf810000, 0xbefe0404, 0xf8001890, 0, 0xbf810000];
+    let decode = |words: &[u32]| {
+        crate::rdna2::disassemble(&words.iter().copied().flat_map(u32::to_le_bytes).collect::<Vec<_>>())
+    };
+    assert!(bounded(&decode(&words), 0, 3, false));
+    for (index, bad) in [(1, 0xbf850003), (5, 0xbefe0406), (6, 0xf8001891)] {
+        let mut code = words;
+        code[index] = bad;
+        assert!(!bounded(&decode(&code), 0, 3, false));
+    }
+}
+
+#[test]
+fn wrexec_remains_bounded_by_its_saved_source() {
+    for (narrow, save, clear) in [(false, 0xbeac047e, 0xbeac3a2c), (true, 0xbeac037e, 0xbeac472c)] {
+        assert!(proof(&[save, 0x7da40c00, clear, 0xbf89fffd], narrow));
+        let outside = clear & !255 | 30;
+        assert!(!proof(&[save, 0x7da40c00, outside, 0xbf89fffd], narrow));
+    }
+}
+
+#[test]
+fn rounding_changes_must_be_dead_or_overwritten_after_the_guard() {
+    let check = |tail: &[u32]| {
+        let words = [vec![0xba800881, 0], tail.to_vec()].concat();
+        let code = crate::rdna2::disassemble(&words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+        bounded(&code, 0, 1, false)
+    };
+    assert!(check(&[0x7e10028b, 0xbf810000])); // integer output does not read FP_ROUND16_64
+    assert!(check(&[0x5e100300, 0xbf810000])); // explicit RTZ pack also ignores it
+    assert!(!check(&[0x7e121508, 0xbf810000])); // later f32 -> f16 conversion
+    assert!(!check(&[0xb9000881, 0xbf810000])); // read back MODE[3:2]
+    assert!(check(&[0xba800881, 3, 0x7e121508, 0xbf810000])); // unconditional overwrite
+    assert!(!check(&[0xbf840002, 0xba800881, 3, 0x7e121508, 0xbf810000]));
+    assert!(!check(&[0xbf82fffe])); // loop returns to the guarded write: no valid target
+}
